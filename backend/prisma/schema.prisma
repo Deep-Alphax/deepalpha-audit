@@ -1,0 +1,2293 @@
+// Deep Alpha — Wallet Analytics / Trading PnL
+// Prisma schema. Datasource PostgreSQL.
+// Regras: valores monetários em Decimal (numeric) — NUNCA Float (perda de precisão).
+// Timestamps sempre em UTC; o bucket por hora/dia aplica o timezone do usuário na leitura.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Auth / Identidade
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// ELIXIR_ALPHA (2026-11-24): cargo de comunidade parceira. Dá a Mentoria e as
+/// telas sem custo para nós; tudo que custa (Radar, Tracker, Copy Trade,
+/// carteiras, alertas) fica bloqueado ENQUANTO a conta for FREE — assinou PRO,
+/// o PRO libera tudo. Regra em `billing/entitlement.ts` (`accessOf`).
+enum Role {
+  USER
+  ADMIN
+  ELIXIR_ALPHA
+}
+
+model User {
+  id       String  @id @default(cuid())
+  email    String  @unique
+  // Null quando a conta é só Google (sem login local por senha).
+  password String?
+
+  firstName  String  @default("")
+  lastName   String  @default("")
+  // avatarUrl: URL exibida no front. Para contas Google, a foto é BAIXADA e
+  // re-hospedada por nós (bytes em `avatarData`, servidos por GET /users/:id/avatar)
+  // → avatarUrl aponta para o nosso endpoint, não para o googleusercontent.
+  avatarUrl  String?
+  avatarData Bytes? // imagem redimensionada (webp) — servida pelo nosso backend
+  avatarMime String? // content-type de `avatarData` (ex.: image/webp)
+
+  // Google OAuth (vínculo por googleId; e-mail verificado exigido na strategy).
+  googleId    String? @unique
+  googleEmail String?
+
+  role          Role    @default(USER)
+  isActive      Boolean @default(true)
+  emailVerified Boolean @default(false)
+
+  // 2FA por e-mail (opcional). Quando true, o login emite um challenge (mfaToken)
+  // e só devolve tokens reais após o código OTP enviado por e-mail.
+  mfaEnabled Boolean @default(false)
+
+  // Revogação de sessão sem denylist: JwtStrategy rejeita access token com iat
+  // anterior a passwordChangedAt (troca/reset de senha derruba sessões roubadas).
+  passwordChangedAt DateTime?
+  lastLoginAt       DateTime?
+
+  language              String  @default("EN")
+  acceptedTerms         Boolean @default(false)
+  acceptedPrivacyPolicy Boolean @default(false)
+
+  deletedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  /// Código de indicação DESTE usuário (ele como afiliado). Nasce na primeira
+  /// abertura do painel de afiliados, não no cadastro: a maioria das contas
+  /// nunca vai indicar ninguém e um índice único cheio de código morto não paga.
+  referralCode String? @unique
+
+  /// Percentuais NEGOCIADOS deste afiliado, em basis points. Null = usa o
+  /// padrão global (`AffiliateSettings`). É o que permite contratar um
+  /// influenciador com condição própria sem mexer no resto da base.
+  affiliateLevel1Bps Int?
+  affiliateLevel2Bps Int?
+
+  /// Quem indicou ESTE usuário. Gravado no cadastro e imutável depois — mudar
+  /// de padrinho depois da venda é exatamente o abuso que o programa convida.
+  referredById String?
+  referredBy   User?   @relation("Referrals", fields: [referredById], references: [id], onDelete: SetNull)
+  referrals    User[]  @relation("Referrals")
+
+  wallets           Wallet[]
+  snapshots         MetricSnapshot[]
+  sources           Source[]
+  catalog           WalletCatalog[]
+  favoriteAuthors   FavoriteAuthor[]
+  kolOverrides      KolUserOverride[]
+  subscription      Subscription?
+  cryptoPayments    CryptoPayment[]
+  pixPayments       PixPayment[]
+  payments          Payment[]
+  couponRedemption  CouponRedemption?
+  lessonProgress    LessonProgress[]
+  alertRules        AlertRule[]
+  notifications     Notification[]
+  pushSubscriptions PushSubscription[]
+
+  commissionsEarned    ReferralCommission[] @relation("AffiliateCommissions")
+  commissionsGenerated ReferralCommission[] @relation("ReferredCommissions")
+
+  trackerFollows TrackerFollow[]
+
+  tradingWallet       TradingWallet?
+  copies              Copy[]
+  devSnipes           DevSnipe[]
+  pixDeposits         PixDeposit[]
+  withdrawalAddresses WithdrawalAddress[]
+  withdrawals         Withdrawal[]
+
+  @@index([googleId])
+  @@index([deletedAt])
+  /// "Quantos usuários indiquei" e a listagem do painel.
+  @@index([referredById])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Billing / Assinaturas
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Planos do produto. FREE não é uma linha no banco: é o que sobra quando não há
+/// assinatura viva. Assim não existe estado divergente entre um campo
+/// `user.plan` e a assinatura real.
+enum Plan {
+  FREE
+  PRO
+}
+
+/// Provedor de cobrança. Enum (e não string livre) porque a escolha muda regra
+/// de negócio. STRIPE renova sozinho; CRYPTO é PRÉ-PAGO (USDC on-chain, ver
+/// `CryptoPayment`) e nunca renova — vencido o período, o acesso cai para FREE.
+enum BillingProvider {
+  STRIPE
+  CRYPTO
+  /// Pix via DePix (Eulen): o pagador paga em reais, recebemos DePix na Liquid.
+  /// Pré-pago como o CRYPTO — não renova.
+  PIX
+  /// Cupom de PRO grátis dado pelo admin (`Coupon`). Não é pagamento: não entra
+  /// no livro-caixa, não renova e acaba sozinho em `currentPeriodEnd`.
+  COUPON
+}
+
+enum CryptoPaymentStatus {
+  PENDING
+  CONFIRMED
+  EXPIRED
+}
+
+/// Cobrança pré-paga em USDC. O usuário paga pela carteira conectada no front,
+/// que devolve o hash da transação; o backend verifica ESSA transação on-chain.
+///
+/// O valor é EXATAMENTE o `amountUnits` da cobrança (`PRO_PRICE_UNITS` na
+/// criação — hoje 100 USDC). O hash é público, então ele sozinho não
+/// prova de quem é o pagamento. O que liga a transação a esta cobrança:
+///  - SOLANA: `reference` — chave aleatória embutida na transferência.
+///  - EVM (Ethereum, Base, Arbitrum, Optimism, Polygon, BSC): assinatura da
+///    mensagem da cobrança pela carteira que enviou (`payerSignature`) — só o
+///    dono da carteira assina. Transferência ERC-20 não tem campo de referência.
+model CryptoPayment {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// Rede escolhida. A carteira é trocada para ela antes de pagar, e só nela o
+  /// hash é verificado.
+  chain       Chain
+  /// Valor exato em micro-USDC (6 casas) em QUALQUER rede — o preço do PRO na
+  /// criação (100 USDC desde 2026-10; antes 50). A verificação usa ESTE valor.
+  /// (Cobranças bem antigas têm centavos únicos.) A BSC usa 18 casas no token; a
+  /// conversão acontece só na comparação (`toTokenUnits`).
+  amountUnits BigInt
+  /// Carteira de destino NO MOMENTO da criação — trocar o env depois não invalida
+  /// cobranças em aberto, que continuam verificadas contra o que o usuário viu.
+  receiver    String
+  /// Solana Pay: chave pública aleatória. Única → nunca casa com outra cobrança.
+  reference   String? @unique
+  /// EVM: bloco da rede escolhida na criação — piso extra só naquela rede.
+  fromBlock   BigInt?
+  periodDays  Int
+
+  status          CryptoPaymentStatus @default(PENDING)
+  /// Transação que pagou. Única por chain: a mesma tx nunca credita duas cobranças.
+  txHash          String?
+  /// Carteira de onde o pagamento DE FATO saiu (lida da transação).
+  payer           String?
+  /// Carteira conectada que enviou o pagamento (informada junto do hash). A
+  /// transação precisa ter saído dela. EVM em minúsculo e PROVADA por assinatura.
+  declaredPayer   String?
+  /// EVM: assinatura (EIP-191 ou EIP-1271) da mensagem da cobrança pela
+  /// `declaredPayer` — prova de posse, guardada para auditoria.
+  payerSignature  String?
+  /// Hash (EVM) / assinatura (Solana) informado pelo front, ainda em verificação.
+  /// NÃO é único: qualquer um pode citar um hash público; só credita a cobrança
+  /// cuja carteira provada (EVM) / reference (Solana) bate — e aí `txHash`
+  /// (único) trava.
+  submittedTxHash String?
+  /// Quando o hash foi informado — hash que nunca aparece on-chain é descartado.
+  submittedAt     DateTime?
+  /// EVM: remetente e nonce da tx informada (lidos da rede, não do front). É o
+  /// que permite reconhecer um "speed up" (mesmo remetente + nonce, outro hash)
+  /// e distinguir um "cancel" (nonce usado por outra tx, sem pagamento).
+  submittedFrom   String?
+  submittedNonce  Int?
+  /// EVM: bloco da rede no momento do "enviei" — piso da busca pela substituta.
+  submittedBlock  BigInt?
+  confirmedAt     DateTime?
+  /// Última consulta ao RPC — segura a rajada de "enviei" e ordena a varredura.
+  checkedAt       DateTime?
+  /// Prazo exibido ao usuário. A detecção continua por mais tempo (ver serviço):
+  /// quem paga atrasado não perde o dinheiro.
+  expiresAt       DateTime
+  createdAt       DateTime            @default(now())
+
+  @@unique([chain, txHash])
+  @@index([status, chain, createdAt])
+  @@index([status, submittedTxHash])
+  @@index([userId, createdAt(sort: Desc)])
+}
+
+enum PixPaymentStatus {
+  PENDING
+  CONFIRMED
+  EXPIRED
+  FAILED
+  /// Estornado — os dias de PRO foram retirados. A Vai de Cripto não documenta
+  /// estorno; o status existe para o dia em que aparecer.
+  REFUNDED
+}
+
+/// Cobrança pré-paga em Pix pela Vai de Cripto (on-ramp OTC: o Pix vira USDT na
+/// nossa carteira Solana). O QR é único por cobrança e só credita uma vez. Quem
+/// decide se pagou é a consulta da parcela (`GET /api/on-ramp/payment`) — o
+/// webhook só avisa que vale a pena consultar.
+///
+/// Nenhum dado do pagador é enviado nem guardado: a API não pede CPF.
+model PixPayment {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// Id da ordem OTC na Vai de Cripto. Nulo só entre gravar a cobrança e o
+  /// `buy` responder — o nosso `id` vai como `external_id` e `payment_id`.
+  orderId        String? @unique
+  /// Valor do QR em centavos de real, travado na criação.
+  amountBrlCents Int
+  /// Equivalente em centavos de dólar — é o que entra no livro-caixa e na
+  /// comissão de afiliado, que somam tudo em USD.
+  amountUsdCents Int
+  /// Reais por USDT da cotação aceita (texto: Decimal quebra a serialização da
+  /// auditoria).
+  fxRate         String
+  fxSource       String
+  /// USDT que a ordem promete (`total_usdt`), como veio.
+  usdtAmount     String?
+  periodDays     Int
+  /// Pix copia e cola. Nulo enquanto a Vai de Cripto gera o QR (assíncrono).
+  qrCopyPaste    String?
+
+  status         PixPaymentStatus @default(PENDING)
+  /// Último status cru da parcela Pix (CREATING, PENDING, RECEIVED…).
+  providerStatus String           @default("CREATING")
+  /// Transferência do USDT na Solana (chega depois do Pix, com a ordem DONE).
+  blockchainTxId String?
+  /// `pix_txid` da parcela.
+  pixTxId        String?
+  /// Vencimento do QR, quando a Vai de Cripto informa.
+  expiresAt      DateTime?
+  confirmedAt    DateTime?
+  refundedAt     DateTime?
+  refundReason   String?
+  /// Última consulta na Vai de Cripto — ordena e espaça a varredura.
+  checkedAt      DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([status, createdAt])
+  @@index([status, confirmedAt])
+  @@index([userId, createdAt(sort: Desc)])
+}
+
+enum PaymentStatus {
+  PAID
+  FAILED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+/// Livro-caixa: TODO pagamento da plataforma, cartão (Stripe) e cripto, num
+/// lugar só. Alimentado pelos eventos (fatura paga/falhou, reembolso, crédito
+/// cripto) e reconciliável pelo "Sync" do admin (upsert idempotente pela chave
+/// `(provider, providerRef)`).
+///
+/// `userId` com SetNull: o registro financeiro sobrevive à exclusão da conta
+/// (`userEmail` guarda a foto do e-mail no momento do pagamento).
+model Payment {
+  id        String  @id @default(cuid())
+  userId    String?
+  user      User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+  userEmail String?
+
+  provider BillingProvider
+  status   PaymentStatus
+
+  /// Valor cobrado, em centavos da `currency`.
+  amountCents   Int
+  refundedCents Int    @default(0)
+  currency      String @default("usd")
+
+  /// Stripe: id da fatura (in_…). Cripto: "<CHAIN>:<txHash>".
+  providerRef     String
+  /// Stripe: liga o reembolso (`charge.refunded` só traz a PaymentIntent).
+  paymentIntentId String? @unique
+
+  chain  Chain?
+  txHash String?
+  payer  String?
+
+  /// Fatura hospedada do Stripe ou link do explorer da rede.
+  receiptUrl String?
+
+  /// Quando pagou (ou falhou).
+  paidAt    DateTime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([provider, providerRef])
+  @@index([paidAt(sort: Desc)])
+  @@index([userId, paidAt(sort: Desc)])
+  @@index([status, paidAt(sort: Desc)])
+}
+
+/// DEPRECIADO: cursor da antiga varredura de logs EVM. Não é mais lido nem
+/// gravado (o pagamento agora é verificado pelo hash). Mantido só para não
+/// exigir migration destrutiva; pode ser removido numa limpeza futura.
+model CryptoScanCursor {
+  chain     Chain    @id
+  lastBlock BigInt
+  updatedAt DateTime @updatedAt
+}
+
+/// Ciclo de vida da assinatura. Deliberadamente NÃO é cópia 1:1 dos status de um
+/// provedor: aqui só precisa dar para responder se concede acesso ou não.
+enum SubscriptionStatus {
+  INCOMPLETE
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+}
+
+model Subscription {
+  id     String @id @default(cuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  plan   Plan               @default(PRO)
+  status SubscriptionStatus @default(INCOMPLETE)
+
+  provider               BillingProvider @default(STRIPE)
+  /// Cliente no provedor — reaproveitado entre assinaturas do mesmo usuário.
+  providerCustomerId     String?
+  /// Assinatura no provedor. Único: o webhook faz upsert por este campo.
+  providerSubscriptionId String?         @unique
+
+  /// Fim do ciclo pago. O acesso expira aqui MESMO que o webhook de cancelamento
+  /// nunca chegue — é o que impede PRO vitalício por falha de entrega.
+  currentPeriodEnd  DateTime?
+  cancelAtPeriodEnd Boolean   @default(false)
+  canceledAt        DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, currentPeriodEnd])
+  @@index([providerCustomerId])
+}
+
+/// Cupom de PRO grátis (decisão 2026-11-09). Código compartilhável que dá
+/// `days` de PRO, com teto de usos e validade opcional. Só resgata quem NUNCA
+/// teve PRO, e cada conta resgata um cupom na vida (`CouponRedemption.userId`
+/// único). Desativar não tira os dias de quem já resgatou.
+model Coupon {
+  id   String @id @default(cuid())
+  /// Sempre em maiúsculas (normalizado na escrita e no resgate).
+  code String @unique
+  days Int
+
+  maxRedemptions Int
+  /// Contador mantido na MESMA transação do resgate, com `redeemedCount <
+  /// maxRedemptions` no WHERE: é o que impede estourar o teto em corrida.
+  redeemedCount  Int       @default(0)
+  expiresAt      DateTime?
+  active         Boolean   @default(true)
+  /// Anotação interna do admin. Nunca vai para o usuário.
+  note           String?
+  /// Admin que criou. Sem relação de propósito: o histórico do cupom não
+  /// depende da conta do admin continuar existindo (a auditoria guarda o resto).
+  createdById    String?
+
+  redemptions CouponRedemption[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([createdAt(sort: Desc)])
+}
+
+/// Convite que dá o cargo ELIXIR_ALPHA (link `/mentorship?invite=CODE`).
+/// Mesmo desenho do `Coupon`: contador na mesma escrita do resgate, com o teto
+/// no WHERE (sem estourar em corrida). Sem tabela de resgate: o uso só conta
+/// quando o cargo MUDA de USER para ELIXIR_ALPHA (idempotente por natureza), e a
+/// auditoria do `User` guarda quem trocou.
+model AccessInvite {
+  id        String    @id @default(cuid())
+  /// Sempre em maiúsculas (normalizado na escrita e no resgate).
+  code      String    @unique
+  /// Cargo concedido. Fixo em ELIXIR_ALPHA pelo serviço: convite NUNCA dá ADMIN.
+  role      Role      @default(ELIXIR_ALPHA)
+  /// null = sem teto.
+  maxUses   Int?
+  usedCount Int       @default(0)
+  expiresAt DateTime?
+  active    Boolean   @default(true)
+  /// Anotação interna do admin.
+  note      String?
+  /// Admin que criou (sem relação, como no cupom).
+  createdById String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([createdAt(sort: Desc)])
+}
+
+/// Um resgate. `userId` único = um cupom por conta, para sempre. SetNull para o
+/// histórico sobreviver à exclusão da conta (`userEmail` guarda a foto).
+model CouponRedemption {
+  id        String   @id @default(cuid())
+  couponId  String
+  coupon    Coupon   @relation(fields: [couponId], references: [id], onDelete: Restrict)
+  userId    String?  @unique
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  userEmail String
+  /// Fim do PRO grátis concedido neste resgate.
+  periodEnd DateTime
+  createdAt DateTime @default(now())
+
+  @@index([couponId, createdAt(sort: Desc)])
+}
+
+/// Idempotência de webhook. O provedor REENTREGA eventos; reprocessar um
+/// `invoice.paid` estenderia o período duas vezes. A PK é o id do evento no
+/// provedor, então o INSERT duplicado falha e o handler sai sem efeito colateral.
+model BillingEvent {
+  /// Id do evento no provedor (ex.: `evt_…` no Stripe).
+  id          String          @id
+  provider    BillingProvider @default(STRIPE)
+  type        String
+  processedAt DateTime        @default(now())
+
+  @@index([provider, type])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Carteiras (multi-wallet, multi-chain)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Família da chain — governa validação de endereço e qual provider/normalizador usar.
+enum ChainType {
+  EVM
+  SOLANA
+}
+
+// Chains concretas suportadas no MVP. EVM compartilha formato de endereço (0x…);
+// SOLANA usa base58. Novas chains entram aqui sem alterar o resto do schema.
+enum Chain {
+  SOLANA
+  ETHEREUM
+  BASE
+  ARBITRUM
+  BSC
+  POLYGON
+  OPTIMISM
+}
+
+enum SyncStatus {
+  PENDING // cadastrada, ainda não sincronizada
+  SYNCING // ingestão em andamento
+  SYNCED // histórico atualizado
+  ERROR // última sync falhou (ver syncError)
+}
+
+// Fonte de swaps "pinada" por carteira: decidida no 1º sync e NUNCA trocada — os
+// trades de uma carteira vêm sempre da MESMA fonte, evitando mistura (a mesma tx
+// reconstruída por dois providers viraria linhas duplicadas/inconsistentes).
+//  - BIRDEYE: Solana (trades dedicados, USD real) — primário quando há key.
+//  - HELIUS:  Solana (reconstrução por delta) — fallback se o Birdeye falhar no 1º sync.
+//  - MORALIS: EVM (Wallet API).
+enum SwapSource {
+  BIRDEYE
+  HELIUS
+  MORALIS
+}
+
+// Papel da carteira no sistema:
+//  - OWN: carteira DO usuário (entra nas métricas de portfólio/PnL dele).
+//  - SOURCE: carteira de uma FONTE de alpha que o usuário segue (ingerida para
+//    atribuir os trades do usuário por lead-lag; NUNCA entra nas métricas dele).
+// O mesmo pipeline de ingestão (WalletSyncService) serve os dois papéis.
+enum WalletKind {
+  OWN
+  SOURCE
+}
+
+model Wallet {
+  id String @id @default(cuid())
+
+  // DEPRECATED (fase expand): a carteira agora é COMPARTILHADA (canônica por
+  // chain+addressNorm) e a relação usuário↔carteira vive em WalletCatalog. Estes
+  // campos seguem opcionais só durante a transição e serão dropados na fase contract.
+  userId String?
+  user   User?   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // DEPRECATED (fase expand): papel agora vive em WalletCatalog.role. Ver acima.
+  kind     WalletKind @default(OWN)
+  sourceId String?
+  source   Source?    @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  // address: forma canônica de exibição (checksum EVM / base58 Solana).
+  // addressNorm: forma normalizada p/ dedupe e lookup (lowercase no EVM;
+  // idêntico ao address no Solana, que é case-sensitive).
+  address     String
+  addressNorm String
+  chainType   ChainType
+  chain       Chain
+  label       String?
+  isActive    Boolean   @default(true)
+
+  // Estado de sincronização com o provider.
+  syncStatus   SyncStatus  @default(PENDING)
+  syncSource   SwapSource? // fonte de swaps pinada (decidida no 1º sync, imutável)
+  syncCursor   String? // cursor de paginação do provider (ingestão incremental)
+  syncError    String?
+  lastSyncedAt DateTime?
+  firstTxAt    DateTime? // 1ª atividade on-chain conhecida (limite do histórico)
+
+  // Auto-recuperação de falhas transitórias do provider (401/429/5xx/timeout):
+  // tentativas consecutivas falhas + quando o cron pode retentar (backoff). Zeram no
+  // sucesso. Falha permanente (400/404 de dado) ou teto de tentativas → nextRetryAt=null.
+  syncAttempts Int       @default(0)
+  nextRetryAt  DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  trades    Trade[]
+  positions TokenPosition[]
+  snapshots MetricSnapshot[]
+  catalog   WalletCatalog[]
+
+  // Carteira CANÔNICA/compartilhada: um único registro por (chain, addressNorm),
+  // reusado por todos que a catalogam. O mesmo endereço 0x no Ethereum e no Base são
+  // carteiras distintas (atividades on-chain independentes), então a unique é por
+  // `chain`, não `chainType`.
+  @@unique([chain, addressNorm])
+  @@index([userId])
+  @@index([syncStatus])
+  // Cobre a varredura do cron por carteiras em ERROR prontas p/ retry (syncStatus+nextRetryAt).
+  @@index([syncStatus, nextRetryAt])
+  @@index([sourceId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Catálogo: liga um usuário a uma carteira (compartilhada) que ele acompanha.
+// NÃO implica posse — é um bookmark/lookup. Os dados on-chain (trades) são únicos
+// por carteira canônica e reusados por todos que a catalogam.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Papel da carteira NA PERSPECTIVA do usuário (substitui WalletKind, que vivia na
+// Wallet e não permitia "OWN pra mim, SOURCE pra outro").
+enum CatalogRole {
+  TRACKED // carteira que o usuário acompanha (alimenta o dashboard dela)
+  SOURCE // fonte de alpha (lead da atribuição lead-lag)
+}
+
+model WalletCatalog {
+  id       String @id @default(cuid())
+  userId   String
+  user     User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  walletId String
+  wallet   Wallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  role  CatalogRole @default(TRACKED)
+  label String?
+
+  // Fontes SOURCE podem pertencer a um grupo nomeado (Source). null p/ TRACKED.
+  sourceId String?
+  source   Source? @relation(fields: [sourceId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, walletId])
+  @@index([userId])
+  @@index([walletId])
+  @@index([sourceId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Trades normalizados (fonte da verdade para todas as métricas)
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum TradeSide {
+  BUY // recebeu o token base, pagou em quote
+  SELL // vendeu o token base, recebeu quote
+}
+
+// Um swap normalizado (uma perna base<->quote). Idempotente por (wallet, tx, mint, side).
+/**
+ * Resultado de uma varredura de sidewallets/copytraders do Wallet Reader (por KOL).
+ * Cacheado — o front lê os últimos scans; rodar de novo faz upsert.
+ */
+model WalletScan {
+  // A varredura é de UMA carteira, e um KOL tem várias: a chave é o par. Antes
+  // era só `kolId`, e varrer uma segunda carteira sobrescrevia o resultado da
+  // primeira.
+  kolId          String
+  kolName        String
+  scannedAt      DateTime
+  // "queued" | "running" | "complete" | "error". A varredura saiu do caminho da
+  // request: o POST enfileira e devolve na hora, o worker preenche o resto e
+  // avisa por socket.
+  status         String
+  publicWallet   String
+  tokensAnalyzed Int      @default(0)
+  apiCalls       Int      @default(0)
+  flagged        Json // ScanFlagged[]
+  summary        String   @db.Text
+  updatedAt      DateTime @updatedAt
+
+  @@id([kolId, publicWallet])
+  @@index([kolId])
+  @@index([status])
+}
+
+/**
+ * Cache de leitura on-chain, por endereço.
+ * O resultado é o MESMO para todo mundo e não muda no passado, então buscar de
+ * novo é desperdício puro — ainda mais com a Birdeye em ~1 req/s. Duas
+ * varreduras que compartilham um candidato pagam a chamada uma vez só.
+ */
+model OnchainCache {
+  // "<tipo>:<chain>:<address>" — ex.: "swaps:sol:4rXiu…", "transfers:sol:4rXiu…"
+  key       String   @id
+  payload   Json
+  fetchedAt DateTime @default(now())
+
+  @@index([fetchedAt])
+}
+
+model Trade {
+  id       String @id @default(cuid())
+  walletId String
+  wallet   Wallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  chainType ChainType
+  txHash    String
+  blockTime DateTime // UTC — timestamp on-chain do bloco
+  side      TradeSide
+
+  // Ativo negociado (base) e ativo de cotação (quote — normalmente estável/native).
+  baseMint   String
+  baseSymbol String?
+  baseAmount Decimal @db.Decimal(38, 18) // qtd absoluta do token base
+
+  quoteMint   String
+  quoteSymbol String?
+  quoteAmount Decimal @db.Decimal(38, 18) // qtd absoluta do quote
+
+  // Valuation em USD no instante do bloco (do provider). priceUsd = USD por 1 base.
+  usdValue Decimal @db.Decimal(38, 12) // notional do trade em USD
+  priceUsd Decimal @db.Decimal(38, 18)
+
+  // Taxas: gas/DEX. feeUsd alimenta a métrica "% do valor que virou taxa".
+  feeUsd    Decimal @default(0) @db.Decimal(38, 12)
+  feeNative Decimal @default(0) @db.Decimal(38, 18)
+
+  // Qualidade do dado: se o preço USD veio direto do provider (true) ou foi
+  // estimado/imputado (false). Alimenta o campo de confiança/precisão dos agregados.
+  priceResolved Boolean @default(true)
+
+  dexProgram String? // router/programa da DEX
+  raw        Json? // payload cru do provider (auditoria/reprocessamento)
+  createdAt  DateTime @default(now())
+
+  // Fontes de alpha às quais este trade foi atribuído (lead-lag). Só faz sentido
+  // para trades de carteira OWN; recomputável (ver TradeAttribution).
+  attributions TradeAttribution[]
+
+  @@unique([walletId, txHash, baseMint, side])
+  @@index([walletId, blockTime])
+  @@index([walletId, baseMint, blockTime])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fontes de alpha (desks/grupos que o usuário segue) + atribuição de trades
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Uma "Fonte" = um provedor de sinal que o usuário acompanha, representado por
+// uma ou mais carteiras on-chain (Wallet kind=SOURCE). Os trades do usuário são
+// atribuídos a uma fonte quando ele COMPRA o mesmo token logo após a fonte.
+model Source {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  name     String
+  isActive Boolean @default(true)
+
+  // Janela de atribuição (lead-lag): tempo máximo, em horas, entre a compra da
+  // fonte e a minha compra para o trade ainda contar como "segui essa fonte".
+  attributionWindowHours Int @default(6)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  wallets      Wallet[]
+  attributions TradeAttribution[]
+  entries      WalletCatalog[]
+
+  // O nome é único por usuário (catálogo pessoal de fontes).
+  @@unique([userId, name])
+  @@index([userId])
+}
+
+// Atribuição de um trade (compra do usuário) a uma fonte, via lead-lag. Tabela
+// derivada/recomputável: apagada e recriada quando trades/fontes mudam. Uma
+// mesma compra pode casar com mais de uma fonte (todas que "chamaram" o token).
+model TradeAttribution {
+  id       String @id @default(cuid())
+  tradeId  String
+  trade    Trade  @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  sourceId String
+  source   Source @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  // Rastreabilidade: qual compra da fonte casou e a defasagem (compra do usuário − compra da fonte).
+  leadTradeId  String
+  leadWalletId String
+  lagSeconds   Int
+
+  createdAt DateTime @default(now())
+
+  @@unique([tradeId, sourceId])
+  @@index([sourceId])
+  @@index([tradeId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Posição por token (ledger materializado — acelera agregados sem rescan total)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model TokenPosition {
+  id       String @id @default(cuid())
+  walletId String
+  wallet   Wallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  mint   String
+  symbol String?
+
+  // Custo médio ponderado (WACC) e quantidade corrente ainda em carteira.
+  qtyHeld     Decimal   @default(0) @db.Decimal(38, 18)
+  avgCostUsd  Decimal   @default(0) @db.Decimal(38, 18) // custo médio por unidade
+  realizedPnl Decimal   @default(0) @db.Decimal(38, 12) // PnL realizado acumulado (USD)
+  feesUsd     Decimal   @default(0) @db.Decimal(38, 12)
+  buyCount    Int       @default(0)
+  sellCount   Int       @default(0)
+  firstBuyAt  DateTime?
+  lastTradeAt DateTime?
+
+  updatedAt DateTime @updatedAt
+
+  @@unique([walletId, mint])
+  @@index([walletId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Snapshot de métricas (cache de leitura — invalidado a cada nova sync)
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum MetricScope {
+  WALLET // métricas de uma carteira específica
+  PORTFOLIO // agregado de todas as carteiras do usuário
+}
+
+enum MetricPeriod {
+  D30
+  D90
+  M12
+}
+
+model MetricSnapshot {
+  id       String  @id @default(cuid())
+  userId   String
+  user     User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  walletId String? // null quando scope = PORTFOLIO
+  wallet   Wallet? @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  scope  MetricScope
+  period MetricPeriod
+
+  // Resultado calculado (PnL total, nº trades, buckets por hora/dia, hold times,
+  // trades-após-perda, precisão/confiança, etc.). JSON versionado pelo tradesHash.
+  data       Json
+  tradesHash String // hash das entradas — se mudou, o snapshot é recomputado
+  computedAt DateTime @default(now())
+
+  @@unique([userId, walletId, scope, period])
+  @@index([userId])
+}
+
+// Cache de candles OHLC por token (Bloco 2 — pico pós-entrada / benchmark).
+// Evita refazer chamadas ao provider (custo/rate-limit). Preços como Decimal.
+model TokenCandle {
+  id        String    @id @default(cuid())
+  chainType ChainType
+  chain     Chain
+  mint      String
+  timeframe String // '1h' | '1d'
+  openTime  DateTime // início do bucket (UTC)
+
+  open  Decimal @db.Decimal(38, 18)
+  high  Decimal @db.Decimal(38, 18)
+  low   Decimal @db.Decimal(38, 18)
+  close Decimal @db.Decimal(38, 18)
+
+  createdAt DateTime @default(now())
+
+  @@unique([chain, mint, timeframe, openTime])
+  @@index([chain, mint, timeframe, openTime])
+}
+
+// Cobertura de candles já BUSCADOS por (chain, mint, timeframe). Registra a janela
+// [fromTime, toTime] que já consultamos no provider — MESMO quando ele devolveu 0
+// candles (token morto/sem OHLCV). Serve de "negative cache": se a janela pedida já
+// está coberta, servimos do banco (possivelmente vazio) SEM tocar a API. Candles
+// históricos são imutáveis → uma janela passada nunca precisa ser refeita.
+model TokenCandleCoverage {
+  chain     Chain
+  mint      String
+  timeframe String // '1h' | '1d'
+  fromTime  DateTime // início da janela já coberta (UTC)
+  toTime    DateTime // fim da janela já coberta (UTC)
+  fetchedAt DateTime @default(now())
+
+  @@id([chain, mint, timeframe])
+}
+
+// Preço/liquidez ATUAL de um token, PERSISTIDO (não só cache). Uma linha por
+// (chain, mint) — a última leitura do provider (Jupiter/DexScreener). `fetchedAt`
+// é o critério de frescor: leituras recentes são reusadas sem tocar a API.
+// `priceUsd` null = sem mercado/liquidez (rugado) — também persistido p/ não
+// re-consultar token morto a cada request.
+model TokenPrice {
+  chain        Chain
+  mint         String
+  priceUsd     Decimal? @db.Decimal(38, 18)
+  liquidityUsd Decimal? @db.Decimal(38, 2)
+  fetchedAt    DateTime @default(now())
+
+  @@id([chain, mint])
+  @@index([fetchedAt])
+}
+
+// Preço do SOL (USD) por DIA (fechamento), persistido. O fechamento diário é
+// imutável → uma vez salvo, nunca refaz chamada (CoinGecko). Base do USD dos
+// swaps SOL-quoted e de conversões.
+model SolDayPrice {
+  day       String   @id // YYYY-MM-DD (UTC)
+  priceUsd  Decimal  @db.Decimal(38, 18)
+  fetchedAt DateTime @default(now())
+}
+
+// ─────────────────────────── Discord Feed (bot) ───────────────────────────
+
+// Regra de monitoramento de um canal do Discord. Gerenciada pelo admin (CRUD).
+// Ao dar match do `pattern` numa mensagem do canal `channelId`, a captura é
+// persistida (CapturedMessage) e empurrada para o Telegram (`telegramChatId`).
+model DiscordMonitor {
+  id   String  @id @default(cuid())
+  name String? // rótulo opcional para o admin identificar a regra
+
+  // Alvo: um CANAL específico (channelId) OU um SERVIDOR inteiro (guildId, sem
+  // channelId → observa todos os canais do servidor). Ao menos um dos dois.
+  channelId      String? // ID do canal do Discord
+  guildId        String? // ID do servidor (guild) — observa o servidor todo se sem channelId
+  // Padrão de match: regex "/corpo/flags" OU substring literal (case-insensitive).
+  // VAZIO/null = espelha TODAS as mensagens (inclusive de bots).
+  pattern        String?
+  // Destino do push no Telegram (ex.: -100...). Obrigatório nas regras do
+  // Discord (o self-bot espelha para lá); opcional nas do Telegram.
+  telegramChatId String?
+
+  /// Origem da regra. DISCORD: channelId/guildId são snowflakes do Discord.
+  /// TELEGRAM: guildId = id do grupo/canal (-100…) e channelId = id do tópico
+  /// (fórum) opcional. Mesma tabela = mesmo CRUD, mesmo recorte FREE/PRO e
+  /// mesma árvore de grupos no Radar para as duas plataformas.
+  platform FeedPlatform @default(DISCORD)
+
+  // Espera ~1.5s e captura a RESPOSTA do bot (Rick etc.) com dados ricos, em vez
+  // da mensagem crua do usuário. Desligável por regra.
+  waitForBotReply Boolean @default(true)
+  isActive        Boolean @default(true)
+
+  /// Grupo liberado para o plano FREE (o admin escolhe quais). FREE só recebe
+  /// capturas destes; PRO recebe todas. Default `false`: grupo novo nasce PRO,
+  /// então esquecer de marcar nunca vaza conteúdo pago.
+  freeTier Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  captures CapturedMessage[]
+
+  @@index([channelId])
+  @@index([guildId])
+  @@index([isActive])
+  @@index([freeTier])
+  @@index([platform, isActive])
+}
+
+// Mensagem capturada de um canal monitorado (feed cru). Global (não é por usuário)
+// — o acesso é gated por JWT. `embed`/`links` preservam o conteúdo rico para o site.
+model CapturedMessage {
+  id String @id @default(cuid())
+
+  monitorId String?
+  monitor   DiscordMonitor? @relation(fields: [monitorId], references: [id], onDelete: SetNull)
+
+  guildName        String?
+  guildId          String? // snowflake do servidor (p/ montar a URL do ícone)
+  guildIconUrl     String? // URL do ícone do servidor (CDN do Discord), quando houver
+  channelId        String
+  channelName      String?
+  authorTag        String?
+  authorId         String? // ID do autor no Discord (snowflake) — identidade estável p/ perfil/favoritos
+  matchedPattern   String?
+  discordMessageId String?
+
+  text  String   @db.Text // texto extraído (content + embeds)
+  embed Json? // embeds crus (para render rico no site)
+  links String[] // URLs extraídas
+
+  sentToTelegram Boolean @default(false)
+  telegramError  String?
+
+  /// Origem da captura. Telegram entra pelo leitor MTProto (Tracker) e reusa
+  /// a mesma tabela: Radar e Tracker leem um feed só.
+  platform FeedPlatform @default(DISCORD)
+
+  createdAt DateTime @default(now())
+
+  calls         MessageCall[]
+  notifications Notification[]
+
+  @@index([channelId])
+  @@index([monitorId])
+  @@index([createdAt])
+  // "Mensagens por autor" (perfil / feed de favoritos) — paginação por recência.
+  // authorTag é a identidade usada (presente em 100% das capturas; o snowflake
+  // authorId só passou a ser gravado depois e cobre parte do histórico).
+  @@index([authorId, createdAt])
+  @@index([authorTag, createdAt])
+  // Feed por canal / recorte FREE ordenado por recência. Criados CONCURRENTLY
+  // (ver as migrations 20260928*).
+  @@index([channelId, createdAt])
+  @@index([monitorId, createdAt])
+  // Busca do feed (`ILIKE '%termo%'` em texto OU autor). Sem trigram, cada
+  // busca de termo raro varria a tabela inteira (~1,9 s com 500 mil linhas).
+  // Custo: índice GIN grande (ordem do próprio texto) e escrita um pouco mais
+  // cara por captura — aceito porque a busca é caminho do usuário e a captura
+  // é uma linha por mensagem.
+  @@index([text(ops: raw("gin_trgm_ops"))], type: Gin, map: "CapturedMessage_text_trgm_idx")
+  @@index([authorTag(ops: raw("gin_trgm_ops"))], type: Gin, map: "CapturedMessage_authorTag_trgm_idx")
+}
+
+/**
+ * Contadores da árvore de grupos do Radar, mantidos na ESCRITA (um upsert por
+ * captura) em vez de agregados na LEITURA. Antes cada abertura do Radar fazia
+ * GROUP BY na tabela inteira de capturas (~2 s com 500 mil linhas, crescendo
+ * com o histórico); aqui a leitura soma dezenas de linhas.
+ * Chave por (monitor, canal) — e não só canal — porque o recorte do plano FREE
+ * é por monitor. `monitorId = ""` = captura sem monitor (nunca é gratuita).
+ * Sem FK de propósito: apagar um monitor não pode apagar a contagem do canal.
+ * Contagem derivada e recomputável: o cron diário `reconcileChannelStats`
+ * reconstrói a tabela a partir das capturas, corrigindo qualquer deriva
+ * (upsert que falhou, monitor apagado).
+ */
+model FeedChannelStat {
+  monitorId    String
+  channelId    String
+  guildName    String?
+  channelName  String?
+  guildIconUrl String?
+  count        Int      @default(0)
+  lastAt       DateTime
+
+  @@id([monitorId, channelId])
+}
+
+// "Call" derivada de uma mensagem capturada: um token (CA/mint) e/ou ticker citado
+// num grupo, num instante. Tabela derivada (recomputável) e INDEXADA para o
+// cruzamento eficiente trade × call (atribuição de fonte por Discord). Uma mensagem
+// pode gerar várias calls (vários CAs/tickers). `guildName` = o servidor (a "fonte").
+model MessageCall {
+  id                String          @id @default(cuid())
+  capturedMessageId String
+  capturedMessage   CapturedMessage @relation(fields: [capturedMessageId], references: [id], onDelete: Cascade)
+
+  chainType ChainType? // EVM | SOLANA (inferido do CA/link); null quando só ticker
+  mint      String? // CA/mint normalizado (lowercase no EVM); null quando só ticker
+  ticker    String? // símbolo em MAIÚSCULO sem '$'; null quando só CA
+
+  guildName String? // servidor de origem (a fonte)
+  channelId String
+  calledAt  DateTime // = createdAt da mensagem (instante da call)
+
+  /// Plataforma da fonte (Discord/Telegram) — separa grupos homônimos.
+  platform  FeedPlatform @default(DISCORD)
+  /// Autor normalizado (handle em minúsculas, sem "@"). Casa com os handles
+  /// que o admin cadastra no KOL (`KolPreset.telegramHandle/discordHandle`).
+  authorKey String?
+
+  outcome TrackerCallOutcome?
+
+  @@index([mint, calledAt])
+  @@index([authorKey, calledAt])
+  @@index([ticker, calledAt])
+  @@index([capturedMessageId])
+}
+
+// Usuário do Discord em BLACKLIST: mensagens dele NÃO são encaminhadas ao Telegram
+// (global, vale para todas as regras). Casa por `discordUserId` (snowflake, exato)
+// e/ou `username` (substring case-insensitive no username/tag). Ao menos um setado.
+model BlacklistedUser {
+  id            String  @id @default(cuid())
+  discordUserId String? // ID do usuário no Discord (snowflake) — match exato
+  username      String? // username/tag (ou parte) — match case-insensitive
+  reason        String?
+  isActive      Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([isActive])
+}
+
+// Autor do Discord "seguido" (favoritado) por um usuário da plataforma. Escopo por
+// conta. A CHAVE de follow (`authorId`) guarda o `authorTag` do autor — identidade
+// presente em 100% das capturas (o snowflake só cobre parte do histórico). Casa
+// com `CapturedMessage.authorTag`. Idempotente por (userId, authorId).
+model FavoriteAuthor {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  authorId  String // chave de follow = authorTag do autor (match exato)
+  authorTag String? // exibição (redundante com a chave; mantido por clareza)
+
+  // A linha existe por DOIS motivos independentes: seguir o autor e/ou
+  // personalizá-lo. `followed=false` = só personalização (apelido/cor/foto), que
+  // aparece nos cards mas NÃO entra na lista nem no feed de favoritos.
+  followed Boolean @default(true)
+
+  // Personalização por conta (modal "Personalizar usuário").
+  nickname String? // apelido dado pelo usuário (sobrepõe o nome exibido)
+  color    String? // chave de cor do avatar (allowlist), null = cor por hash
+
+  // Foto do avatar re-hospedada (bytes NOSSOS, webp), servida por endpoint público
+  // pela chave `id` (cuid, não enumerável) — mesmo padrão do avatar de usuário.
+  photoData      Bytes?
+  photoMime      String?
+  photoUpdatedAt DateTime? // cache-busting da URL da foto
+
+  createdAt DateTime @default(now())
+
+  @@unique([userId, authorId])
+  @@index([userId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// KOL Index (Wallet Reader)
+// ─────────────────────────────────────────────────────────────────────────────
+// Modelo em DUAS camadas: um PRESET global que todo usuário enxerga, e um
+// OVERRIDE por conta que só o dono vê. O estado efetivo é `preset + override`,
+// com o override vencendo campo a campo. Admin escreve no preset; usuário comum
+// só escreve no próprio override.
+
+// PRESET: a lista de KOLs servida a TODOS. Só ADMIN escreve (rotas
+// `/wallet-reader/admin/*`). Semeado 1× a partir de `data/kol-profiles.json`;
+// o `id` é o mesmo do JSON, então os scans já gravados (`WalletScan.kolId`)
+// continuam casando.
+/// Acesso a um KOL do índice (ver `KolPreset.access`).
+enum KolAccess {
+  FREE
+  PRO
+}
+
+model KolPreset {
+  id String @id
+
+  name      String
+  wallets   Json     @default("[]") // WalletRef[] — { name, address }
+  squads    String[] @default([])
+  relevance Int      @default(20) // 0–100 (o `seedRelevance` do JSON)
+  types     String[] @default([]) // ids da taxonomia de tipos de trader
+  twitter   String   @default("")
+  notes     String   @default("")
+  avatar    String? // data URL enviada pelo admin; null = avatar determinístico
+
+  /// Handles do KOL nos grupos de call (sem "@", minúsculos). É o que liga a
+  /// MENSAGEM de um autor à CARTEIRA dele no Tracker — casamento exato, sem
+  /// inferência. Vazio = não aparece como autor de calls.
+  telegramHandle String @default("")
+  discordHandle  String @default("")
+  /// Handle do KOL no app FOMO (o feed da fomoapi.io identifica o trader
+  /// pelo handle, não pela carteira).
+  fomoHandle     String @default("")
+
+  /// Quem vê este KOL (decisão 2026-11-30). PRO = só PRO/ADMIN; o FREE (e a
+  /// conta Elixir) vê um card com cadeado. FREE = liberado por inteiro, até as
+  /// carteiras. Padrão PRO: nada abre por esquecimento — o admin libera um a um.
+  access KolAccess @default(PRO)
+
+  /// Foto DATADA dos dados levantados fora da plataforma (leitura on-chain,
+  /// risco de farm, due diligence) — formato em `wallet-reader/kol-profile.ts`.
+  /// Só o admin grava; null = KOL sem perfil (a tela mostra como antes).
+  profile    Json?
+  // Resumo do card, DERIVADO de `profile` na gravação. Colunas próprias para a
+  // listagem filtrar/ordenar sem carregar o JSON de todos os KOLs.
+  farmRisk   String?
+  pnl30d     Float?
+  winRate    Float?
+  researched Boolean  @default(false)
+  medals     String[] @default([])
+
+  // Exclusão é SOFT: overrides de usuário e scans referenciam `id` sem FK —
+  // apagar de verdade deixaria essas linhas órfãs e perderia histórico.
+  deletedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([deletedAt])
+  @@index([telegramHandle])
+  @@index([discordHandle])
+  @@index([fomoHandle])
+  // Busca por nome no preset é ILIKE '%termo%' — B-tree não serve para isso.
+  // O GIN + gin_trgm_ops (extensão pg_trgm, criada na migration) é o que faz a
+  // busca da tela de admin parar de varrer a tabela inteira.
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin)
+}
+
+// OVERRIDE: o que UM usuário mudou em UM KOL, na conta dele. Campo null = herda
+// do preset; `Json?` (e não `String[]`) exatamente para distinguir "não mexi"
+// (null) de "esvaziei" ([]), que uma lista escalar do Prisma não expressa.
+//
+// Sem FK para `KolPreset`: um KOL criado pelo próprio usuário (`isCustom`) não
+// existe no preset, e uma FK impediria a linha. A junção é feita no serviço.
+model KolUserOverride {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  kolId String
+
+  name      String?
+  relevance Int?
+  types     Json? // string[] | null
+  // Squads da CONTA: string[] | null — NOMES livres. O estado efetivo do KOL é
+  // a união destes com os `squads` do preset; estes são os que o usuário pode
+  // tirar. Substituiu `fnfGroups` (ids de KolUserGroup): grupo/FnF e squad eram
+  // o mesmo conceito com dois modelos, e a rail acabava com duas facetas que
+  // filtravam em AND.
+  squads    Json?
+  twitter   String?
+  notes     String?
+  // null = herda o avatar do preset; "" = o usuário LIMPOU (volta ao hash).
+  avatar    String?
+
+  walletsAdded         Json? // WalletRef[]
+  walletsRemoved       Json? // string[] — endereços do preset ocultados
+  dismissedSidewallets Json? // string[]
+
+  // KOL que só existe para este usuário (não veio do preset).
+  isCustom Boolean @default(false)
+  // O usuário escondeu da coleção dele um KOL que veio do preset.
+  deleted  Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, kolId])
+  @@index([userId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Mentoria — trilhas, aulas e progresso
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Cor de acento da barra de progresso de uma trilha. Guardamos o NOME do
+/// token (não o hex) para a paleta continuar sendo decidida no front — trocar
+/// o valor de `--color-green-11` não exige migration.
+enum MentorshipAccent {
+  PRINCIPAL
+  GREEN
+  AZUL
+  VIOLETA
+}
+
+/// Categoria: o nível de cima da mentoria (Categoria → Módulo → Aula). Na tela
+/// vira uma seção com título e a grade dos módulos dela. Sem slug de propósito:
+/// não tem página própria, e as URLs continuam `/mentorship/<slug-do-módulo>`.
+model MentorshipCategory {
+  id          String  @id @default(cuid())
+  title       String
+  description String  @default("")
+  /// Ordem das seções na tela. Mesma regra de `MentorshipModule.position`.
+  position    Int     @default(0)
+  /// Categoria em rascunho esconde TODOS os módulos dela da tela do usuário.
+  published   Boolean @default(true)
+
+  modules MentorshipModule[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([published, position])
+}
+
+/// Trilha (o "módulo" da tela): agrupa aulas em ordem.
+model MentorshipModule {
+  id         String             @id @default(cuid())
+  /// `Restrict`: apagar uma categoria com módulos é recusado (409 no admin).
+  /// Cascata aqui levaria as aulas e o progresso de todo mundo num clique.
+  categoryId String
+  category   MentorshipCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  /// Identificador estável usado na URL (/mentorship/<slug>). Trocar o título
+  /// não deve quebrar link já compartilhado, por isso slug é campo próprio.
+  slug       String             @unique
+
+  title    String
+  subtitle String @default("")
+  /// Rótulo curto ao lado do título ("Module 1"). Livre de propósito: a
+  /// numeração exibida nem sempre acompanha `position` (módulo bônus, extra).
+  label    String @default("")
+  coverUrl String @default("")
+
+  accent    MentorshipAccent @default(PRINCIPAL)
+  /// Ordem DENTRO da categoria. Inteiro esparso: reordenar reescreve só as
+  /// linhas movidas.
+  position  Int              @default(0)
+  /// Rascunho não aparece para o usuário — só na tela de admin.
+  published Boolean          @default(true)
+
+  lessons MentorshipLesson[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([published, position])
+  @@index([categoryId, position])
+}
+
+/// Aula. `onDelete: Cascade` no módulo: aula não existe fora de uma trilha.
+model MentorshipLesson {
+  id       String           @id @default(cuid())
+  moduleId String
+  module   MentorshipModule @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+
+  title       String
+  description String @default("")
+  /// Número exibido no badge ("EP 04"). Separado de `position` porque o
+  /// episódio é parte do nome da aula e não muda ao reordenar a esteira.
+  episode     Int    @default(1)
+  /// Duração em SEGUNDOS. Inteiro, não string formatada: o "14:20" e o
+  /// "faltam 6min" são derivados na leitura.
+  durationSec Int    @default(0)
+  coverUrl    String @default("")
+  videoUrl    String @default("")
+
+  position  Int     @default(0)
+  published Boolean @default(true)
+
+  progress  LessonProgress[]
+  materials MentorshipMaterial[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([moduleId, position])
+}
+
+/// Rótulo do quadradinho colorido do card de material ("PDF", "XLS", …).
+/// Enum e não string livre: a cor do quadrado é escolhida por ele no front, e
+/// um valor novo sem cor correspondente sairia sem estilo na tela.
+enum MentorshipMaterialKind {
+  PDF
+  XLS
+  DOC
+  JSON
+  ZIP
+  LINK
+}
+
+/// Anexo de UMA aula (guia em PDF, planilha, arquivo de config).
+///
+/// Guarda a URL de um arquivo JÁ hospedado — não há upload aqui. O `sizeBytes`
+/// é informado pelo admin junto com a URL, porque medir o arquivo exigiria uma
+/// requisição de saída a cada leitura da tela (e um HEAD num host de terceiro
+/// é uma dependência externa no caminho do usuário).
+model MentorshipMaterial {
+  id       String           @id @default(cuid())
+  lessonId String
+  lesson   MentorshipLesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  title     String
+  url       String
+  kind      MentorshipMaterialKind @default(PDF)
+  /// Tamanho em BYTES; `0` = desconhecido, e aí o front não mostra a linha.
+  /// Int basta: 2 GB de teto para um anexo de aula é folgado.
+  sizeBytes Int                    @default(0)
+
+  position Int @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([lessonId, position])
+}
+
+/// Progresso de UM usuário em UMA aula. É a fonte do "Continue where you left
+/// off" e das porcentagens da trilha.
+model LessonProgress {
+  id       String           @id @default(cuid())
+  userId   String
+  user     User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lessonId String
+  lesson   MentorshipLesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  /// Onde o vídeo parou, em segundos.
+  positionSec Int       @default(0)
+  completed   Boolean   @default(false)
+  completedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, lessonId])
+  /// "Continue de onde parou" = a linha mais recente do usuário. Sem este
+  /// índice a consulta varre todo o progresso da base a cada abertura da tela.
+  @@index([userId, updatedAt(sort: Desc)])
+}
+
+// ─────────────────────────── Programa de afiliados ───────────────────────────
+
+/// Estado do repasse ao afiliado. O pagamento sai POR FORA do sistema (Pix,
+/// transferência); aqui só registramos o que é devido e o que já foi quitado —
+/// por isso não há nada de provedor de pagamento neste model.
+enum CommissionStatus {
+  PENDING
+  PAID
+}
+
+/// Uma comissão por FATURA paga de um indicado (20% recorrente enquanto ele
+/// for PRO). Uma linha por fatura, não por assinatura: é o que permite somar
+/// "ganhos do mês" sem recalcular nada e o que torna o acúmulo idempotente.
+model ReferralCommission {
+  id String @id @default(cuid())
+
+  /// Quem recebe (o dono do código usado no cadastro).
+  affiliateId String
+  affiliate   User   @relation("AffiliateCommissions", fields: [affiliateId], references: [id], onDelete: Cascade)
+
+  /// Quem pagou a fatura que gerou esta comissão.
+  referredUserId String
+  referredUser   User   @relation("ReferredCommissions", fields: [referredUserId], references: [id], onDelete: Cascade)
+
+  /// Fatura no provedor.
+  providerInvoiceId String
+
+  /// 1 = quem indicou direto; 2 = quem indicou o indicador.
+  /// Uma fatura gera ATÉ DUAS linhas, uma por nível — por isso a trava de
+  /// idempotência é (fatura, nível) e não a fatura sozinha.
+  level Int @default(1)
+
+  /// Quanto o indicado pagou e a fatia do afiliado, em centavos da MESMA moeda.
+  paidAmountCents Int
+  amountCents     Int
+  currency        String @default("usd")
+
+  /// Percentual aplicado, em basis points (2000 = 20%), gravado POR FATURA:
+  /// mudar a regra amanhã não reescreve o que já foi apurado.
+  rateBps Int
+
+  status CommissionStatus @default(PENDING)
+  /// Quando o repasse foi feito por fora — preenchido à mão pelo financeiro.
+  paidAt DateTime?
+
+  createdAt DateTime @default(now())
+
+  /// O Stripe reentrega `invoice.paid`; sem isto a mesma fatura pagaria duas vezes.
+  @@unique([providerInvoiceId, level])
+  /// Histórico do painel: as comissões de um afiliado, mais recentes primeiro.
+  @@index([affiliateId, createdAt(sort: Desc)])
+  /// "Available earnings" = soma das PENDING de um afiliado.
+  @@index([affiliateId, status])
+}
+
+/// Percentuais PADRÃO do programa de afiliados, em basis points.
+///
+/// Linha única (`id` fixo): é configuração do produto, não entidade. Os
+/// valores gravados aqui só valem para comissões FUTURAS — cada
+/// `ReferralCommission` guarda o `rateBps` que usou, então mudar o padrão
+/// nunca reescreve o que já foi apurado.
+model AffiliateSettings {
+  /// Sempre "default". O `@id` com valor fixo é o que garante a linha única.
+  id String @id @default("default")
+
+  /// Quem indicou DIRETO (João → José).
+  level1Bps Int @default(2000)
+  /// Quem indicou o indicador (João ganha de novo quando José traz o Joel).
+  level2Bps Int @default(500)
+
+  updatedAt DateTime @updatedAt
+}
+
+// ─────────────────────────────── Alertas ───────────────────────────────
+
+/// O que dispara um alerta quando uma captura nova chega no feed.
+enum AlertKind {
+  /// Autor específico postou (chave = `authorTag`, a mesma do follow).
+  AUTHOR
+  /// Captura num canal específico (chave = `channelId`).
+  CHANNEL
+  /// Texto da captura contém um termo (ticker, CA, palavra) — case-insensitive.
+  KEYWORD
+}
+
+/// Regra de alerta do usuário. FREE tem 1, PRO ilimitadas (`plan-limits.ts`).
+///
+/// Quem já tinha mais regras e caiu para FREE NÃO perde nada: as regras ficam,
+/// mas só a mais antiga ativa é avaliada. Voltar ao PRO religa todas.
+model AlertRule {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  kind  AlertKind
+  /// Chave do alvo, já normalizada: authorTag / channelId exatos; KEYWORD em
+  /// minúsculas (o match é case-insensitive).
+  value String
+  /// Rótulo de exibição (nome do canal, apelido do autor) — só UI.
+  label String?
+
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  notifications Notification[]
+
+  /// A mesma regra duas vezes dispararia a mesma notificação duas vezes.
+  @@unique([userId, kind, value])
+  /// Casamento no hot path: "quem quer saber deste autor/canal?".
+  @@index([kind, value, isActive])
+  @@index([userId, createdAt])
+}
+
+/// Notificação entregue a um usuário (sininho do site + push).
+model Notification {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  ruleId String?
+  rule   AlertRule? @relation(fields: [ruleId], references: [id], onDelete: SetNull)
+
+  capturedMessageId String
+  capturedMessage   CapturedMessage @relation(fields: [capturedMessageId], references: [id], onDelete: Cascade)
+
+  title String
+  body  String
+
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  /// Uma captura que casa com várias regras do mesmo usuário vira UMA
+  /// notificação — e o `createMany({ skipDuplicates })` torna a entrega
+  /// idempotente se o evento for processado duas vezes.
+  @@unique([userId, capturedMessageId])
+  /// Lista do sininho, mais recentes primeiro (paginação por cursor).
+  @@index([userId, createdAt(sort: Desc)])
+  /// Contador de não lidas.
+  @@index([userId, readAt])
+}
+
+/// Inscrição de Web Push de um navegador. Um usuário pode ter várias
+/// (desktop + celular). O `endpoint` é o identificador do navegador no
+/// serviço de push; quando o serviço responde 404/410 a linha é apagada.
+model PushSubscription {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  endpoint String @unique
+  p256dh   String
+  auth     String
+
+  userAgent String?
+
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+
+  @@index([userId])
+}
+
+// ─── Auditoria ───────────────────────────────────────────────────────────────
+
+enum AuditAction {
+  PAGE_VIEW
+  CREATE
+  UPDATE
+  DELETE
+  CREATE_MANY
+  UPDATE_MANY
+  DELETE_MANY
+  LOGIN
+  LOGIN_FAILED
+  LOGOUT
+  /// Copy Trade (W1 custodial): carteira criada, saque pedido/enviado,
+  /// endereço de saque cadastrado/confirmado.
+  W1_CREATED
+  WITHDRAW_REQUESTED
+  WITHDRAW_SENT
+  WITHDRAW_ADDRESS_ADDED
+  WITHDRAW_ADDRESS_CONFIRMED
+}
+
+/// Quem fez: pessoa logada, o próprio sistema (webhook, cron, varredura) ou
+/// alguém sem sessão (ex.: tentativa de login).
+enum AuditActorKind {
+  USER
+  SYSTEM
+  ANONYMOUS
+}
+
+/// Log de auditoria — APENAS INCLUSÃO. Ninguém edita nem apaga pela aplicação;
+/// só a retenção (cron) remove: PAGE_VIEW após 90 dias, o resto após 2 anos.
+///
+/// Sem FK para User de propósito: o registro tem que sobreviver à exclusão da
+/// conta (é justamente quando mais se precisa dele). O e-mail do autor é uma
+/// FOTO do momento, pelo mesmo motivo.
+model AuditLog {
+  /// Sequencial: ordena por inserção e serve de cursor de paginação barato.
+  id        BigInt   @id @default(autoincrement())
+  createdAt DateTime @default(now())
+
+  actorKind  AuditActorKind
+  actorId    String?
+  actorEmail String?
+  actorRole  Role?
+
+  action   AuditAction
+  /// Model do Prisma ("User", "Subscription"…). Null em PAGE_VIEW/LOGIN.
+  entity   String?
+  entityId String?
+  /// { campo: { old, new } } — campos sensíveis já chegam como "[redacted]".
+  changes  Json?
+  /// Extras: { count, where } em *_MANY; { email } em LOGIN_FAILED…
+  meta     Json?
+
+  /// Página (PAGE_VIEW) ou rota da API que causou a mudança. Sem query string.
+  path      String?
+  method    String?
+  ip        String?
+  userAgent String?
+
+  @@index([createdAt(sort: Desc)])
+  @@index([actorId, createdAt(sort: Desc)])
+  @@index([entity, entityId, createdAt(sort: Desc)])
+  @@index([action, createdAt(sort: Desc)])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tracker (SocialFi Wallet Tracker) — Figma 1311:47443
+//
+// Feed GLOBAL (igual para todo PRO) das carteiras dos KOLs do índice, em tempo
+// real: trades chegam por webhook (Helius p/ Solana, Moralis Streams p/ EVM),
+// calls chegam dos grupos (Discord + Telegram). Tudo aqui é derivado e
+// recomputável a partir de trades/calls.
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum FeedPlatform {
+  DISCORD
+  TELEGRAM
+  /// Callouts da pump.fun (thesis + CA), lidos das carteiras dos KOLs.
+  PUMPFUN
+  /// Theses/trades do app FOMO (fomo.family) via fomoapi.io.
+  FOMO
+}
+
+/// Carteira de KOL observada em tempo real. Espelho achatado de
+/// `KolPreset.wallets` (Json) — existe para o lookup O(1) por endereço no
+/// webhook e para registrar os endereços nos providers. Reconstruída quando o
+/// preset muda (`TrackerWalletsService.rebuild`).
+model TrackerWallet {
+  chainType ChainType
+  /// Forma canônica: base58 no Solana; minúsculo no EVM.
+  address   String
+  kolId     String
+  label     String?
+  createdAt DateTime  @default(now())
+
+  @@id([chainType, address])
+  @@index([kolId])
+}
+
+/// Metadados + mercado de um token visto pelo Tracker (DexScreener). Também
+/// guarda o pico de MC — base de "runner" (≥5x do 1º MC visto, em 7 dias).
+model TrackerToken {
+  chain            Chain
+  mint             String
+  symbol           String?
+  name             String?
+  imageUrl         String?
+  priceUsd         Decimal?  @db.Decimal(38, 18)
+  mcUsd            Decimal?  @db.Decimal(38, 2)
+  liquidityUsd     Decimal?  @db.Decimal(38, 2)
+  /// 1º MC observado (âncora do runner).
+  firstSeenAt      DateTime  @default(now())
+  firstMcUsd       Decimal?  @db.Decimal(38, 2)
+  peakMcUsd        Decimal?  @db.Decimal(38, 2)
+  peakAt           DateTime?
+  /// Quando cruzou o múltiplo de runner dentro da janela (null = não é runner).
+  runnerAt         DateTime?
+  /// Último trade/call — define quais tokens o cron de mercado ainda atualiza.
+  lastActivityAt   DateTime  @default(now())
+  marketAt         DateTime?
+  /// Maior liquidez já vista (base da detecção de rug).
+  peakLiquidityUsd Decimal?  @db.Decimal(38, 2)
+  /// Quando a liquidez sumiu (≤ piso, depois de um pico relevante). null = não rugou.
+  rugAt            DateTime?
+  updatedAt        DateTime  @updatedAt
+
+  @@id([chain, mint])
+  @@index([lastActivityAt])
+  @@index([runnerAt])
+}
+
+/// Série curta de mercado (1 ponto por ciclo do cron, ~1/min) dos tokens
+/// ativos: gráfico "Market cap · 1h" do drawer e quedas de liquidez em
+/// minutos. Retenção de poucas horas (cron apaga) — não é histórico.
+model TrackerTokenTick {
+  chain        Chain
+  mint         String
+  at           DateTime
+  mcUsd        Decimal  @db.Decimal(38, 2)
+  liquidityUsd Decimal? @db.Decimal(38, 2)
+
+  @@id([chain, mint, at])
+  @@index([at])
+}
+
+/// Swap de uma carteira de KOL. Idempotente por (chain, tx, carteira, token,
+/// lado) — o provider reentrega o mesmo evento e o webhook pode chegar duas
+/// vezes (confirmado/não confirmado no Moralis).
+model TrackerTrade {
+  id          String    @id @default(cuid())
+  kolId       String
+  chain       Chain
+  wallet      String
+  txHash      String
+  blockTime   DateTime
+  side        TradeSide
+  mint        String
+  tokenAmount Decimal   @db.Decimal(38, 18)
+  /// Perna de cotação (SOL/ETH/BNB/USDC…) — o "12 SOL" do card.
+  quoteSymbol String
+  quoteAmount Decimal   @db.Decimal(38, 18)
+  usdValue    Decimal   @db.Decimal(38, 2)
+  priceUsd    Decimal?  @db.Decimal(38, 18)
+  mcUsd       Decimal?  @db.Decimal(38, 2)
+
+  /// Só compras: "% do saldo" (Solana), múltiplo da mediana de compras 30d e
+  /// se é a maior compra da carteira em 30d. `isStrike` = múltiplo ≥ STRIKE.
+  balancePct     Decimal? @db.Decimal(7, 2)
+  medianMultiple Decimal? @db.Decimal(12, 2)
+  largest30d     Boolean  @default(false)
+  isStrike       Boolean  @default(false)
+
+  /// Desfecho da compra (acerto = MC ≥2x em 24h). null = janela aberta.
+  peakMcUsd Decimal? @db.Decimal(38, 2)
+  hit       Boolean?
+
+  createdAt DateTime @default(now())
+
+  @@unique([chain, txHash, wallet, mint, side])
+  @@index([blockTime])
+  @@index([kolId, blockTime])
+  @@index([chain, mint, blockTime])
+  @@index([side, hit, blockTime])
+}
+
+/// Card do feed: UM KOL × UM token. Materializado na escrita (trade ou call
+/// do KOL) para o feed paginar por cursor sem GROUP BY na leitura.
+model TrackerThread {
+  id             String        @id @default(cuid())
+  kolId          String
+  chain          Chain
+  mint           String
+  firstAt        DateTime
+  lastActivityAt DateTime
+  /// Call do próprio KOL sobre o token (null = compra silenciosa).
+  callMessageId  String?
+  callAt         DateTime?
+  callPlatform   FeedPlatform?
+  callGroup      String?
+  hasBuy         Boolean       @default(false)
+  hasSell        Boolean       @default(false)
+  isStrike       Boolean       @default(false)
+  /// Maior trade do card em USD (filtro "Value").
+  maxUsd         Decimal       @default(0) @db.Decimal(38, 2)
+
+  @@unique([kolId, chain, mint])
+  @@index([lastActivityAt(sort: Desc), id(sort: Desc)])
+  @@index([callGroup, lastActivityAt(sort: Desc)])
+  @@index([chain, lastActivityAt(sort: Desc)])
+}
+
+/// Desfecho de uma call com CA (acerto = MC ≥2x do MC da call em 24h).
+/// Alimenta o "Top sources". Call só com ticker não é avaliável e não entra.
+model TrackerCallOutcome {
+  callId    String       @id
+  call      MessageCall  @relation(fields: [callId], references: [id], onDelete: Cascade)
+  chain     Chain
+  mint      String
+  platform  FeedPlatform
+  groupName String
+  calledAt  DateTime
+  mcAtCall  Decimal?     @db.Decimal(38, 2)
+  peakMcUsd Decimal?     @db.Decimal(38, 2)
+  multiple  Decimal?     @db.Decimal(12, 2)
+  hit       Boolean?
+
+  @@index([calledAt])
+  @@index([platform, groupName, calledAt])
+  @@index([hit, calledAt])
+}
+
+/// Comprador cedo de um runner (base do Wallets Discovery).
+model TrackerRunnerBuyer {
+  chain      Chain
+  mint       String
+  address    String
+  firstBuyAt DateTime
+
+  @@id([chain, mint, address])
+  @@index([chain, address])
+}
+
+/// Carteira fora do índice que pegou vários runners recentes cedo.
+/// Recalculada pelo cron do Discovery.
+model TrackerDiscoveredWallet {
+  chain         Chain
+  address       String
+  runnersCaught Int
+  runnersTotal  Int
+  /// Últimos N runners (mais novo primeiro): pegou (true) ou não.
+  pattern       Boolean[]
+  /// [{ mint, symbol, chain }] — os runners pegos mais recentes.
+  recentTokens  Json      @default("[]")
+  pnl30dUsd     Decimal?  @db.Decimal(38, 2)
+  score         Float     @default(0)
+  updatedAt     DateTime  @updatedAt
+
+  @@id([chain, address])
+  @@index([score(sort: Desc)])
+}
+
+/// "Seguir" do Discovery: favorito/filtro por usuário (não entra no tracking).
+model TrackerFollow {
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  chain     Chain
+  address   String
+  createdAt DateTime @default(now())
+
+  @@id([userId, chain, address])
+}
+
+/// Estado dos registros externos (id do webhook Helius, stream Moralis, hash
+/// dos endereços já enviados). Chave/valor pequeno, sem segredos.
+model TrackerProviderState {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Deep Ranking — temporadas e classificação dos KOLs do índice
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Temporada do Deep Ranking (o admin cadastra). Pontuam as calls feitas
+/// entre `startsAt` e `endsAt`. `prizes[i]` = prêmio em USD da posição i+1
+/// (lista vazia = temporada sem prêmios).
+model RankingSeason {
+  id        String            @id @default(cuid())
+  name      String
+  startsAt  DateTime
+  endsAt    DateTime
+  prizes    Int[]             @default([])
+  createdAt DateTime          @default(now())
+  updatedAt DateTime          @updatedAt
+  standings RankingStanding[]
+
+  @@index([startsAt])
+  @@index([endsAt])
+}
+
+/// Classificação MATERIALIZADA pelo cron (a leitura não agrega calls). Uma
+/// linha por KOL com ao menos uma call avaliada na temporada.
+model RankingStanding {
+  seasonId    String
+  season      RankingSeason @relation(fields: [seasonId], references: [id], onDelete: Cascade)
+  kolId       String
+  position    Int
+  points      Int
+  /// Calls avaliadas (1ª call de cada token, janela de 24h já fechada).
+  calls       Int
+  /// Calls com acerto (MC ≥2x do MC da call em 24h).
+  hits        Int
+  /// Posição no último fechamento diário (00:00 UTC) — base da seta ▲▼.
+  /// null = entrou depois do fechamento.
+  refPosition Int?
+  /// Quando o KOL entrou na temporada ("Novos no Deep Ranking" do Copy Trade).
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  @@id([seasonId, kolId])
+  @@index([seasonId, position])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Leaderboard — foto diária do radar (coletor externo, 2026-11-28)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Uma foto por dia UTC, mandada pelo coletor (`POST /leaderboard/ingest`).
+/// `data` é o JSON JÁ SANEADO (`leaderboard/leaderboard-snapshot.ts`); a API
+/// serve da memória e só relê quando chega foto nova. Ficam as últimas 35.
+/// Nenhuma wallet daqui entra no `KolPreset` ou no Tracker.
+model LeaderboardSnapshot {
+  id        String   @id @default(cuid())
+  /// Dia UTC (00:00) de `takenAt` — reenviar o mesmo dia substitui a foto.
+  day       DateTime @unique @db.Date
+  takenAt   DateTime
+  traders   Int
+  wallets   Int
+  data      Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// Estado do coletor diário do Leaderboard, que roda DENTRO da API
+/// (`leaderboard/collector/`). Uma linha só (`id = "default"`).
+/// `tierHistory`: `{ model, tiers }`: a versão da regra de nível e a histerese
+/// (handle minúsculo → publicado, candidato, leituras seguidas). Regra nova =
+/// histórico recomeça. Só é gravado depois de uma foto publicada.
+model LeaderboardCollectorState {
+  id             String    @id
+  tierHistory    Json      @default("{}")
+  lastRunAt      DateTime?
+  lastStatus     String?
+  lastMessage    String?
+  lastDurationMs Int?
+  updatedAt      DateTime  @updatedAt
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Copy Trade — W1 custodial e execução (decisão 2026-10-20)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// W1: carteira de trading da plataforma, UMA por usuário. A secret key só
+/// existe cifrada (envelope): AES-256-GCM com uma DEK própria, e a DEK cifrada
+/// pela KEK do KMS externo. Só o processo signer decifra — a API nunca.
+/// Fora da auditoria automática (`UNAUDITED_MODELS`): o log gravaria os bytes.
+model TradingWallet {
+  id               String    @id @default(cuid())
+  userId           String    @unique
+  user             User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  /// Endereço público (base58).
+  address          String    @unique
+  /// iv(12) | tag(16) | ciphertext — secret key de 64 bytes cifrada com a DEK.
+  secretCiphertext Bytes
+  /// DEK cifrada pela KEK (blob do KMS).
+  dekCiphertext    Bytes
+  /// Chave do KMS usada (id/ARN/alias) — permite rotacionar a KEK.
+  kekId            String
+  /// Versão do formato do envelope (entra na AAD).
+  envelopeVersion  Int       @default(1)
+  /// Último saldo lido (lamports) — o executor relê antes de cada compra.
+  balanceLamports  BigInt?
+  balanceAt        DateTime?
+  createdAt        DateTime  @default(now())
+}
+
+enum CopyStatus {
+  ACTIVE
+  /// Pausado pelo usuário: não compra nem vende.
+  PAUSED
+  /// Parado pelo sistema (saldo baixo, limite de perda). Saldo volta sozinho;
+  /// limite de perda só o usuário retoma.
+  STOPPED
+  /// Encerrado pelo usuário ("Parar de copiar"). Vai para o histórico.
+  ENDED
+}
+
+enum CopyStopReason {
+  LOW_BALANCE
+  LOSS_LIMIT
+}
+
+/// Um copy: o usuário segue UMA carteira (KOL do índice) com as regras de
+/// `config` (JSON versionado, validado no DTO — ver `copy-config.ts`).
+model Copy {
+  id         String          @id @default(cuid())
+  userId     String
+  user       User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// KOL do índice (preset). Copy por endereço resolve para o KOL dono da carteira.
+  kolId      String
+  /// Nome exibido na criação ("@handle") — o KOL pode sair do índice.
+  label      String
+  status     CopyStatus      @default(ACTIVE)
+  stopReason CopyStopReason?
+  config     Json
+  statusAt   DateTime        @default(now())
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+  endedAt    DateTime?
+
+  events    CopyEvent[]
+  positions CopyPosition[]
+
+  @@index([kolId, status])
+  @@index([userId, status])
+}
+
+enum CopyTrigger {
+  /// Swap do KOL capturado pelo Tracker.
+  KOL_TRADE
+  /// Meta de lucro/perda do usuário ("Minhas metas").
+  TARGET
+}
+
+enum CopyDecision {
+  /// Na fila do signer.
+  PENDING
+  /// Em execução (travado por um worker).
+  EXECUTING
+  COPIED
+  /// Barrado por regra do copy (Deep Score, filtro, já comprou…).
+  IGNORED
+  /// Não copiado por estado (saldo baixo, pausado, limite do dia).
+  NOT_COPIED
+  /// Tentou e falhou (slippage, rota, RPC) — `error` diz por quê.
+  FAILED
+  /// Modo shadow: o que FARIA, com quote real, sem enviar.
+  SHADOW
+}
+
+/// Cada decisão do copy sobre uma ação do KOL — é a linha da linha do tempo
+/// ("Você comprou 0,5 SOL", "Ignorado: Deep Score 48") E o job do signer
+/// (fila em Postgres: `PENDING` → `FOR UPDATE SKIP LOCKED`). Criada na mesma
+/// transação da decisão (outbox): nada se perde num restart.
+model CopyEvent {
+  id           String       @id @default(cuid())
+  copyId       String
+  copy         Copy         @relation(fields: [copyId], references: [id], onDelete: Cascade)
+  userId       String
+  trigger      CopyTrigger
+  /// `TrackerTrade.id` (KOL_TRADE) ou `target:<i>:<abertura da posição>` (TARGET).
+  sourceId     String
+  side         TradeSide
+  mint         String
+  decision     CopyDecision
+  /// Motivo legível por máquina: `deep_score:48`, `low_balance`, `paused`…
+  reason       String?
+  /// O que o KOL fez (exibição).
+  kolQuoteSol  Decimal?     @db.Decimal(38, 18)
+  kolMcUsd     Decimal?     @db.Decimal(38, 2)
+  kolMultiple  Decimal?     @db.Decimal(12, 2)
+  /// Plano: compra em SOL / fração da posição a vender (0–1).
+  planSol      Decimal?     @db.Decimal(38, 18)
+  planFraction Decimal?     @db.Decimal(7, 6)
+  /// Execução.
+  attempts     Int          @default(0)
+  lockedAt     DateTime?
+  txSignature  String?
+  filledSol    Decimal?     @db.Decimal(38, 18)
+  filledTokens Decimal?     @db.Decimal(38, 18)
+  /// Só vendas: resultado realizado em SOL.
+  pnlSol       Decimal?     @db.Decimal(38, 18)
+  error        String?
+  createdAt    DateTime     @default(now())
+  executedAt   DateTime?
+
+  @@unique([copyId, sourceId, side])
+  @@index([decision, createdAt])
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([copyId, createdAt(sort: Desc)])
+}
+
+/// Posição aberta de um copy num token (custo médio). Escrita só pelo signer,
+/// na mesma transação do fill.
+model CopyPosition {
+  copyId      String
+  copy        Copy      @relation(fields: [copyId], references: [id], onDelete: Cascade)
+  mint        String
+  tokens      Decimal   @db.Decimal(38, 18)
+  costSol     Decimal   @db.Decimal(38, 18)
+  realizedSol Decimal   @default(0) @db.Decimal(38, 18)
+  openedAt    DateTime  @default(now())
+  closedAt    DateTime?
+  /// Índices das metas ("Minhas metas") já executadas nesta posição.
+  targetsHit  Int[]     @default([])
+  /// Posição do modo shadow (fills cotados, nada on-chain). Faz parte da chave:
+  /// simulada e real nunca se misturam — promover o usuário a live não
+  /// transforma posição simulada em venda real (decisão 2026-10-20).
+  simulated   Boolean   @default(false)
+  updatedAt   DateTime  @updatedAt
+
+  @@id([copyId, mint, simulated])
+  @@index([closedAt])
+}
+
+/// Endereço de saque cadastrado. Só libera depois de confirmado por e-mail E
+/// de 24 h de carência (`activeAt`) — conta invadida não saca na hora.
+model WithdrawalAddress {
+  id          String    @id @default(cuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  address     String
+  label       String    @default("")
+  confirmedAt DateTime?
+  activeAt    DateTime
+  revokedAt   DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@unique([userId, address])
+}
+
+enum WithdrawalStatus {
+  PENDING
+  EXECUTING
+  SENT
+  FAILED
+}
+
+/// Saque da W1 — executado pelo signer (mesma fila em Postgres).
+model Withdrawal {
+  id          String           @id @default(cuid())
+  userId      String
+  user        User             @relation(fields: [userId], references: [id], onDelete: Restrict)
+  toAddress   String
+  lamports    BigInt
+  status      WithdrawalStatus @default(PENDING)
+  attempts    Int              @default(0)
+  lockedAt    DateTime?
+  txSignature String?
+  error       String?
+  createdAt   DateTime         @default(now())
+  sentAt      DateTime?
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+}
+
+// ───────────────────────── Dev Snipe (2026-10-22) ─────────────────────────
+
+/// Token lançado na pump.fun (stream do PumpPortal + backfill da pump.fun).
+/// Base do Dev Snipe: histórico do dev (tokens, migração, melhor múltiplo),
+/// "Devs em alta" e "Lançamentos recentes". MC em SOL (a curva fala em SOL).
+model PumpLaunch {
+  mint        String    @id
+  creator     String
+  symbol      String?
+  name        String?
+  /// Assinatura da criação; null = veio do backfill (sem a tx).
+  signature   String?
+  createdAt   DateTime
+  /// MC no lançamento — base do "melhor múltiplo". null = desconhecido.
+  launchMcSol Decimal?  @db.Decimal(24, 6)
+  /// Último MC visto e o maior (stream de trades ou refresh pós-migração).
+  lastMcSol   Decimal?  @db.Decimal(24, 6)
+  peakMcSol   Decimal?  @db.Decimal(24, 6)
+  mcAt        DateTime?
+  migrated    Boolean   @default(false)
+  migratedAt  DateTime?
+  indexedAt   DateTime  @default(now())
+
+  @@index([creator, createdAt(sort: Desc)])
+  @@index([createdAt])
+  @@index([migrated, migratedAt])
+}
+
+enum SnipeStatus {
+  ACTIVE
+  PAUSED
+  /// Chegou ao limite de tokens ("Para depois de N tokens").
+  DONE
+  /// Encerrado pelo usuário.
+  ENDED
+}
+
+enum SnipeTrigger {
+  /// O dev criou um token novo (compra).
+  LAUNCH
+  /// Regra de venda do usuário (lucro, perda, trailing, dev vendeu, migrou).
+  RULE
+}
+
+/// Um Dev Snipe: compra o próximo token que a carteira `dev` lançar, com as
+/// regras de `config` (JSON versionado, validado no DTO — `snipe-config.ts`).
+model DevSnipe {
+  id        String      @id @default(cuid())
+  userId    String
+  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  dev       String
+  /// "DEVx…k3Pa".
+  label     String
+  status    SnipeStatus @default(ACTIVE)
+  config    Json
+  /// Tokens já snipados (o "1 de 3").
+  sniped    Int         @default(0)
+  statusAt  DateTime    @default(now())
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+  endedAt   DateTime?
+
+  events    SnipeEvent[]
+  positions SnipePosition[]
+
+  @@index([dev, status])
+  @@index([userId, status])
+}
+
+/// Decisão do snipe (compra no lançamento, venda por regra) E job do signer —
+/// mesma fila em Postgres do Copy Trade (`PENDING` → `FOR UPDATE SKIP LOCKED`).
+/// `runAt` atrasa a execução (regra "Atraso").
+model SnipeEvent {
+  id           String       @id @default(cuid())
+  snipeId      String
+  snipe        DevSnipe     @relation(fields: [snipeId], references: [id], onDelete: Cascade)
+  userId       String
+  trigger      SnipeTrigger
+  /// LAUNCH: o mint. RULE: `rule:<índice>:<abertura da posição>`.
+  sourceId     String
+  side         TradeSide
+  mint         String
+  decision     CopyDecision
+  reason       String?
+  planSol      Decimal?     @db.Decimal(38, 18)
+  planFraction Decimal?     @db.Decimal(7, 6)
+  runAt        DateTime     @default(now())
+  attempts     Int          @default(0)
+  lockedAt     DateTime?
+  txSignature  String?
+  filledSol    Decimal?     @db.Decimal(38, 18)
+  filledTokens Decimal?     @db.Decimal(38, 18)
+  pnlSol       Decimal?     @db.Decimal(38, 18)
+  error        String?
+  createdAt    DateTime     @default(now())
+  executedAt   DateTime?
+
+  @@unique([snipeId, sourceId, side])
+  @@index([decision, runAt])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([mint, side, decision])
+}
+
+/// Posição de um snipe num token (custo médio). Escrita só pelo signer; o
+/// vigia das regras atualiza o topo (`peakPriceSol`) e as regras disparadas.
+model SnipePosition {
+  snipeId      String
+  snipe        DevSnipe  @relation(fields: [snipeId], references: [id], onDelete: Cascade)
+  mint         String
+  simulated    Boolean   @default(false)
+  tokens       Decimal   @db.Decimal(38, 18)
+  costSol      Decimal   @db.Decimal(38, 18)
+  realizedSol  Decimal   @default(0) @db.Decimal(38, 18)
+  /// Maior preço (SOL por token, 6 casas da pump.fun) desde a compra — trailing.
+  peakPriceSol Decimal?  @db.Decimal(38, 24)
+  /// Índices das regras já disparadas nesta posição (cada uma dispara uma vez).
+  rulesFired   Int[]     @default([])
+  openedAt     DateTime  @default(now())
+  closedAt     DateTime?
+  updatedAt    DateTime  @updatedAt
+
+  @@id([snipeId, mint, simulated])
+  @@index([closedAt])
+}
+
+// ───────────────────── Depósito via Pix (2026-10-22) ─────────────────────
+
+enum DepositStatus {
+  /// Esperando o Pix.
+  PENDING
+  /// Pix recebido; envio na fila do signer.
+  PAID
+  /// Signer enviando (swap/transferência ou criação da ordem cross-chain).
+  SENDING
+  /// Ordem cross-chain (deBridge) criada; esperando a entrega no destino.
+  SENT
+  DELIVERED
+  FAILED
+  /// QR venceu sem pagamento.
+  EXPIRED
+}
+
+/// Depósito via Pix (decisão 2026-10-22): o usuário paga em reais e recebe a
+/// moeda escolhida NA CARTEIRA DELE. Pix → USDT na Solana (Vai de Cripto, cai
+/// na tesouraria) → Jupiter (destino Solana) ou deBridge (destino EVM).
+model PixDeposit {
+  id              String        @id @default(cuid())
+  userId          String
+  user            User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  chain           Chain
+  /// "SOL", "BNB", "ETH", "POL", "USDC", "USDT" (catálogo em `onramp.assets.ts`).
+  symbol          String
+  toAddress       String
+  amountBrlCents  Int
+  /// Reais por USDT da cotação (decimal string).
+  brlPerUsdt      String
+  /// USDT comprado e o que vai para o envio (taxas descontadas), em micro-USDT.
+  usdtMicros      BigInt
+  sendMicros      BigInt
+  status          DepositStatus @default(PENDING)
+  /// Pix (Vai de Cripto): ordem, parcela e QR.
+  orderId         String?       @unique
+  providerStatus  String?
+  qrCopyPaste     String?
+  expiresAt       DateTime?
+  checkedAt       DateTime?
+  paidAt          DateTime?
+  /// Hash do USDT entregue pela Vai de Cripto na tesouraria.
+  usdtTxHash      String?
+  /// Envio (fila do signer): próxima tentativa, trava e tentativas.
+  runAt           DateTime      @default(now())
+  lockedAt        DateTime?
+  attempts        Int           @default(0)
+  /// Swap na tesouraria (destino Solana ≠ USDT) e a tx final (envio ou ordem deBridge).
+  swapSignature   String?
+  swapOutRaw      String?
+  txSignature     String?
+  dlnOrderId      String?
+  dstStatus       String?
+  /// Estimativa do que chega (unidade mínima da moeda de destino) e o entregue.
+  estimatedOutRaw String?
+  deliveredRaw    String?
+  deliveredAt     DateTime?
+  error           String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([status, runAt])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([createdAt])
+}
+
+/// Carteira quente da tesouraria do depósito (Solana). Recebe o USDT da Vai de
+/// Cripto e assina os envios. Chave no MESMO envelope da W1 (KMS); só o
+/// processo signer abre. Uma linha por papel (`id`).
+model TreasuryWallet {
+  id               String   @id
+  address          String   @unique
+  secretCiphertext Bytes
+  dekCiphertext    Bytes
+  kekId            String
+  envelopeVersion  Int      @default(1)
+  createdAt        DateTime @default(now())
+}

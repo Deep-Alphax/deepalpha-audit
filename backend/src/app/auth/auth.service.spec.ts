@@ -1,0 +1,439 @@
+import { BadRequestException, ConflictException, HttpException, UnauthorizedException } from '@nestjs/common';
+import * as bcrypt from 'bcryptjs';
+import { AuthService } from './auth.service';
+
+function makeService() {
+  const store = new Map<string, any>();
+  const cache: any = {
+    get: jest.fn((k: string) => Promise.resolve(store.has(k) ? store.get(k) : undefined)),
+    set: jest.fn((k: string, v: any) => {
+      store.set(k, v);
+      return Promise.resolve();
+    }),
+    del: jest.fn((k: string) => {
+      store.delete(k);
+      return Promise.resolve();
+    }),
+  };
+  const client = {
+    user: {
+      findUnique: jest.fn(),
+      findFirst: jest.fn(),
+      create: jest.fn(),
+      update: jest.fn().mockResolvedValue({}),
+    },
+  };
+  const prisma: any = { getReadClient: () => client, getWriteClient: () => client };
+  const cfg: Record<string, string> = { JWT_SECRET: 'secret', JWT_EXPIRES_IN: '30d' };
+  const config: any = { get: jest.fn((k: string, d?: any) => cfg[k] ?? d) };
+  const jwt: any = {
+    sign: jest.fn(() => 'signed-token'),
+    verify: jest.fn(),
+    decode: jest.fn(),
+  };
+  const http: any = { get: jest.fn(), post: jest.fn() };
+  const email: any = {
+    sendAccountDeletionCode: jest.fn().mockResolvedValue(undefined),
+    sendAccountDeletionNotice: jest.fn().mockResolvedValue(undefined),
+    sendWelcomeUser: jest.fn().mockResolvedValue(undefined),
+    send2FACode: jest.fn().mockResolvedValue(undefined),
+    sendPasswordResetCode: jest.fn().mockResolvedValue(undefined),
+    sendPasswordChangedNotification: jest.fn().mockResolvedValue(undefined),
+  };
+  // UsersService: só o fluxo Google usa; devolve o usuário sem alterar (avatar).
+  const users: any = { hydrateGoogleAvatar: jest.fn((u: any) => Promise.resolve(u)) };
+  // AffiliatesService: o cadastro resolve o código de indicação. Por padrão
+  // devolve null (sem link de afiliado), que é o caminho da maioria dos testes.
+  const affiliates: any = { resolveReferrer: jest.fn().mockResolvedValue(null) };
+  // Copy Trade: por padrão a conta não tem dinheiro na W1 (pode excluir).
+  const closure: any = {
+    assertCanClose: jest.fn().mockResolvedValue(undefined),
+    endCopies: jest.fn().mockResolvedValue(undefined),
+  };
+  // EventEmitter: o serviço avisa o gateway para derrubar sockets (session-rules).
+  const events: any = { emit: jest.fn() };
+  const service = new AuthService(jwt, config, prisma, cache, http, email, users, affiliates, closure, events);
+  return { service, client, cache, store, jwt, email, config, users, affiliates, closure, events };
+}
+
+/** Conta ativa: o login pelo Google recusa conta desativada ou excluída. */
+const ACTIVE = { isActive: true, deletedAt: null };
+
+describe('AuthService', () => {
+  describe('validateUser', () => {
+    it('retorna o usuário sem a senha quando as credenciais batem', async () => {
+      const { service, client } = makeService();
+      const password = 'Password1';
+      const hash = await bcrypt.hash(password, 4);
+      client.user.findUnique.mockResolvedValue({
+        id: 'u1', email: 'a@b.com', password: hash, isActive: true, deletedAt: null,
+        firstName: 'A', lastName: 'B', avatarUrl: null, role: 'USER', mfaEnabled: false,
+      });
+      const res = await service.validateUser('a@b.com', password);
+      expect(res.id).toBe('u1');
+      expect(res.password).toBeUndefined();
+    });
+
+    it('retorna null e incrementa o lockout quando a senha está errada', async () => {
+      const { service, client, cache } = makeService();
+      const hash = await bcrypt.hash('correct', 4);
+      client.user.findUnique.mockResolvedValue({
+        id: 'u1', email: 'a@b.com', password: hash, isActive: true, deletedAt: null,
+      });
+      const res = await service.validateUser('a@b.com', 'wrong');
+      expect(res).toBeNull();
+      expect(cache.set).toHaveBeenCalledWith('login_fail:a@b.com', 1, expect.any(Number));
+    });
+
+    it('trava (429) após exceder o limite de falhas', async () => {
+      const { service, store } = makeService();
+      store.set('login_fail:a@b.com', 8);
+      await expect(service.validateUser('a@b.com', 'x')).rejects.toBeInstanceOf(HttpException);
+    });
+
+    it('retorna null para conta inativa/excluída', async () => {
+      const { service, client } = makeService();
+      client.user.findUnique.mockResolvedValue({ id: 'u1', password: 'h', isActive: false, deletedAt: null });
+      expect(await service.validateUser('a@b.com', 'x')).toBeNull();
+    });
+  });
+
+  describe('register', () => {
+    it('rejeita sem aceite dos termos', async () => {
+      const { service } = makeService();
+      await expect(
+        service.register({ email: 'a@b.com', password: 'Password1', complete_name: 'A B', acceptedTerms: false, acceptedPrivacyPolicy: true } as any),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('rejeita e-mail duplicado com Conflict', async () => {
+      const { service, client } = makeService();
+      client.user.findUnique.mockResolvedValue({ id: 'exists' });
+      await expect(
+        service.register({ email: 'a@b.com', password: 'Password1', complete_name: 'A B', acceptedTerms: true, acceptedPrivacyPolicy: true } as any),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('cria a conta, envia boas-vindas e autologa (sem MFA)', async () => {
+      const { service, client, email } = makeService();
+      client.user.findUnique.mockResolvedValue(null);
+      client.user.create.mockResolvedValue({
+        id: 'u1', email: 'a@b.com', firstName: 'A', lastName: 'B', avatarUrl: null, role: 'USER', mfaEnabled: false,
+      });
+      const res: any = await service.register({
+        email: 'A@B.com', password: 'Password1', complete_name: 'A B', acceptedTerms: true, acceptedPrivacyPolicy: true,
+      } as any);
+      expect(client.user.create.mock.calls[0][0].data.email).toBe('a@b.com'); // normalizado
+      expect(email.sendWelcomeUser).toHaveBeenCalled();
+      expect(res.data.access_token).toBe('signed-token');
+    });
+  });
+
+  describe('login', () => {
+    it('emite challenge MFA quando mfaEnabled', async () => {
+      const { service, email } = makeService();
+      const res: any = await service.login({ id: 'u1', email: 'a@b.com', mfaEnabled: true });
+      expect(res.mfaRequired).toBe(true);
+      expect(res.mfaToken).toBeDefined();
+      expect(email.send2FACode).toHaveBeenCalled();
+    });
+
+    it('emite tokens e atualiza lastLoginAt sem MFA', async () => {
+      const { service, client } = makeService();
+      const res: any = await service.login({ id: 'u1', email: 'a@b.com', mfaEnabled: false, firstName: 'A', role: 'USER' });
+      expect(res.data.access_token).toBe('signed-token');
+      expect(res.data.refresh_token).toBe('signed-token');
+      expect(client.user.update).toHaveBeenCalledWith(expect.objectContaining({ data: { lastLoginAt: expect.any(Date) } }));
+    });
+  });
+
+  describe('2FA (verifyAndConsume via enable2FA)', () => {
+    it('ativa o 2FA com o código correto e o consome', async () => {
+      const { service, client, store } = makeService();
+      store.set('2fa_code:u1', '123456');
+      await service.enable2FA('u1', '123456');
+      expect(client.user.update).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { mfaEnabled: true } });
+      expect(store.has('2fa_code:u1')).toBe(false); // consumido
+    });
+
+    it('rejeita código errado e contabiliza tentativa', async () => {
+      const { service, store } = makeService();
+      store.set('2fa_code:u1', '123456');
+      await expect(service.enable2FA('u1', '000000')).rejects.toBeInstanceOf(BadRequestException);
+      expect(store.get('2fa_attempts:u1')).toBe(1);
+    });
+
+    it('rejeita quando não há código no cache', async () => {
+      const { service } = makeService();
+      await expect(service.enable2FA('u1', '123456')).rejects.toThrow(/expired/i);
+    });
+  });
+
+  describe('refreshToken / logout', () => {
+    it('rejeita refresh token na blocklist (logout)', async () => {
+      const { service, store, jwt } = makeService();
+      const raw = 'refresh-abc';
+      const crypto = require('crypto');
+      const hash = crypto.createHash('sha256').update(raw).digest('hex');
+      store.set('logout_rt:' + hash, 1);
+      await expect(service.refreshToken({ refreshToken: raw })).rejects.toBeInstanceOf(UnauthorizedException);
+      expect(jwt.verify).not.toHaveBeenCalled();
+    });
+
+    it('logout coloca o refresh token na blocklist com TTL', async () => {
+      const { service, jwt, cache } = makeService();
+      jwt.decode.mockReturnValue({ exp: Math.floor(Date.now() / 1000) + 3600 });
+      await service.logout('refresh-abc');
+      expect(cache.set).toHaveBeenCalledWith(expect.stringMatching(/^logout_rt:/), 1, expect.any(Number));
+    });
+  });
+
+  describe('changePassword', () => {
+    it('rejeita quando a senha atual está incorreta', async () => {
+      const { service, client } = makeService();
+      const hash = await bcrypt.hash('current', 4);
+      client.user.findUnique.mockResolvedValue({ id: 'u1', password: hash, email: 'a@b.com', firstName: 'A' });
+      await expect(
+        service.changePassword('u1', { currentPassword: 'wrong', newPassword: 'NewPass1' }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+    });
+
+    it('atualiza a senha e marca passwordChangedAt (revogação de sessão)', async () => {
+      const { service, client } = makeService();
+      const hash = await bcrypt.hash('current1', 4);
+      client.user.findUnique.mockResolvedValue({ id: 'u1', password: hash, email: 'a@b.com', firstName: 'A' });
+      await service.changePassword('u1', { currentPassword: 'current1', newPassword: 'NewPass1' });
+      const data = client.user.update.mock.calls[0][0].data;
+      expect(data.passwordChangedAt).toBeInstanceOf(Date);
+      expect(data.password).toMatch(/^\$2[aby]\$/); // hash bcrypt
+    });
+  });
+
+  describe('resetPassword', () => {
+    it('rejeita token que não é de reset', async () => {
+      const { service, jwt } = makeService();
+      jwt.verify.mockReturnValue({ type: 'other' });
+      await expect(service.resetPassword({ token: 't', password: 'NewPass1' })).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('redefine a senha com token válido', async () => {
+      const { service, client, jwt } = makeService();
+      jwt.verify.mockReturnValue({ type: 'password_reset', email: 'a@b.com', userId: 'u1' });
+      client.user.findUnique.mockResolvedValue({ id: 'u1', email: 'a@b.com', password: null, isActive: true, deletedAt: null, firstName: 'A' });
+      const res = await service.resetPassword({ token: 't', password: 'NewPass1' });
+      expect(res.success).toBe(true);
+      expect(client.user.update.mock.calls[0][0].data.passwordChangedAt).toBeInstanceOf(Date);
+    });
+  });
+
+  describe('validateGoogleUser', () => {
+    it('vincula googleId a uma conta existente pelo e-mail', async () => {
+      const { service, client } = makeService();
+      client.user.findFirst.mockResolvedValue(null); // sem googleId
+      client.user.findUnique.mockResolvedValue({ id: 'u1', avatarUrl: null }); // e-mail existe
+      client.user.update.mockResolvedValue({ id: 'u1', googleId: 'g1', ...ACTIVE });
+      const res: any = await service.validateGoogleUser({ googleId: 'g1', email: 'a@b.com', firstName: 'A', lastName: 'B', avatarUrl: null });
+      expect(res.googleId).toBe('g1');
+      expect(client.user.update.mock.calls[0][0].data.emailVerified).toBe(true);
+    });
+
+    it('cria conta só-Google (sem senha local) quando não existe', async () => {
+      const { service, client } = makeService();
+      client.user.findFirst.mockResolvedValue(null);
+      client.user.findUnique.mockResolvedValue(null);
+      client.user.create.mockImplementation(({ data }) => Promise.resolve({ id: 'u2', ...ACTIVE, ...data }));
+      const res: any = await service.validateGoogleUser({ googleId: 'g2', email: 'c@d.com', firstName: 'C', lastName: 'D', avatarUrl: null });
+      expect(res.password).toBeNull();
+      expect(res.emailVerified).toBe(true);
+    });
+
+    it('atribui a indicação ao criar a conta pelo Google', async () => {
+      const { service, client, affiliates } = makeService();
+      client.user.findFirst.mockResolvedValue(null);
+      client.user.findUnique.mockResolvedValue(null);
+      client.user.create.mockImplementation(({ data }) => Promise.resolve({ id: 'u3', ...ACTIVE, ...data }));
+      affiliates.resolveReferrer.mockResolvedValue('afiliado-1');
+
+      const res: any = await service.validateGoogleUser({
+        googleId: 'g3', email: 'e@f.com', firstName: 'E', lastName: 'F', avatarUrl: null,
+        referralCode: 'deep-alpha',
+      });
+
+      expect(affiliates.resolveReferrer).toHaveBeenCalledWith('deep-alpha');
+      expect(res.referredById).toBe('afiliado-1');
+    });
+
+    it('NÃO regrava o padrinho de uma conta que já existe', async () => {
+      // Senão bastaria um login seguinte com outro link para roubar a
+      // atribuição de uma venda já feita.
+      const { service, client, affiliates } = makeService();
+      client.user.findFirst.mockResolvedValue({ id: 'u1', email: 'a@b.com', avatarUrl: null, ...ACTIVE });
+      affiliates.resolveReferrer.mockResolvedValue('afiliado-2');
+
+      await service.validateGoogleUser({
+        googleId: 'g1', email: 'a@b.com', firstName: 'A', lastName: 'B', avatarUrl: null,
+        referralCode: 'outro-codigo',
+      });
+
+      expect(client.user.create).not.toHaveBeenCalled();
+      expect(affiliates.resolveReferrer).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('excluir conta com dinheiro na W1 (Copy Trade)', () => {
+    it('nem envia o código enquanto a W1 tiver saldo', async () => {
+      const { service, closure, email } = makeService();
+      closure.assertCanClose.mockRejectedValue(new BadRequestException('Your W1 still has 1.5 SOL.'));
+      await expect(service.send2FACode('u1', 'a@b.com', { purpose: 'delete' })).rejects.toThrow('Your W1 still has 1.5 SOL.');
+      expect(email.sendAccountDeletionCode).not.toHaveBeenCalled();
+    });
+
+    it('recusa na confirmação ANTES de consumir o código', async () => {
+      const { service, closure, store } = makeService();
+      store.set('2fa_code:u1', '123456');
+      closure.assertCanClose.mockRejectedValue(new BadRequestException('Your W1 still has 1.5 SOL.'));
+      await expect(service.deleteOwnAccount('u1', '123456')).rejects.toThrow('Your W1 still has 1.5 SOL.');
+      // O código continua valendo: o usuário saca e confirma de novo.
+      expect(store.get('2fa_code:u1')).toBe('123456');
+    });
+
+    it('excluída a conta, os copies são encerrados', async () => {
+      const { service, closure, client, store } = makeService();
+      store.set('2fa_code:u1', '123456');
+      client.user.findUnique.mockResolvedValue({
+        id: 'u1', email: 'a@b.com', firstName: 'A', lastName: 'B', createdAt: new Date(), deletedAt: null,
+      });
+      await service.deleteOwnAccount('u1', '123456');
+      expect(closure.endCopies).toHaveBeenCalledWith('u1');
+    });
+  });
+});
+
+describe('AuthService — sessão e banimento', () => {
+  const crypto = require('crypto');
+  const sha = (t: string) => crypto.createHash('sha256').update(t).digest('hex');
+  const nowS = () => Math.floor(Date.now() / 1000);
+
+  describe('e-mail descartável', () => {
+    it.each(['x@mailinator.com', 'x@sub.mailinator.com', 'X@YOPMAIL.COM'])(
+      'cadastro com %s é recusado antes de tocar o banco',
+      async (addr) => {
+        const { service, client } = makeService();
+        await expect(
+          service.register({
+            email: addr, password: 'Password1', complete_name: 'A B', acceptedTerms: true, acceptedPrivacyPolicy: true,
+          } as any),
+        ).rejects.toThrow(/Temporary email/);
+        expect(client.user.findUnique).not.toHaveBeenCalled();
+      },
+    );
+
+    it('e-mail comum segue o cadastro', async () => {
+      const { service, client } = makeService();
+      client.user.findUnique.mockResolvedValue({ id: 'exists' });
+      await expect(
+        service.register({
+          email: 'a@gmail.com', password: 'Password1', complete_name: 'A B', acceptedTerms: true, acceptedPrivacyPolicy: true,
+        } as any),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+  });
+
+  describe('rotação do refresh', () => {
+    function refreshable() {
+      const ctx = makeService();
+      ctx.jwt.verify.mockReturnValue({ sub: 'u1', iat: nowS() - 60, exp: nowS() + 3600 });
+      ctx.client.user.findUnique.mockResolvedValue({
+        id: 'u1', email: 'a@b.com', isActive: true, deletedAt: null, passwordChangedAt: null,
+      });
+      return ctx;
+    }
+
+    it('primeiro uso renova e marca o token usado', async () => {
+      const { service, store } = refreshable();
+      const res: any = await service.refreshToken({ refreshToken: 'rt-1' });
+      expect(res.data.refresh_token).toBe('signed-token');
+      expect(typeof store.get('rt_rotated:' + sha('rt-1'))).toBe('number');
+    });
+
+    it('segundo uso dentro da tolerância (duas abas) ainda renova', async () => {
+      const { service } = refreshable();
+      await service.refreshToken({ refreshToken: 'rt-1' });
+      await expect(service.refreshToken({ refreshToken: 'rt-1' })).resolves.toBeDefined();
+    });
+
+    it('token já trocado, fora da tolerância: 401', async () => {
+      const { service, store } = refreshable();
+      store.set('rt_rotated:' + sha('rt-1'), Date.now() - 31_000);
+      await expect(service.refreshToken({ refreshToken: 'rt-1' })).rejects.toBeInstanceOf(UnauthorizedException);
+    });
+
+    it('refresh emitido antes da troca de senha (ou da desativação): 401', async () => {
+      const { service, client } = refreshable();
+      client.user.findUnique.mockResolvedValue({
+        id: 'u1', email: 'a@b.com', isActive: true, deletedAt: null, passwordChangedAt: new Date(),
+      });
+      await expect(service.refreshToken({ refreshToken: 'rt-1' })).rejects.toBeInstanceOf(UnauthorizedException);
+    });
+
+    it('conta desativada: 401', async () => {
+      const { service, client } = refreshable();
+      client.user.findUnique.mockResolvedValue({
+        id: 'u1', email: 'a@b.com', isActive: false, deletedAt: null, passwordChangedAt: null,
+      });
+      await expect(service.refreshToken({ refreshToken: 'rt-1' })).rejects.toBeInstanceOf(UnauthorizedException);
+    });
+
+    it('cada refresh novo leva um jti próprio', async () => {
+      const { service, jwt } = makeService();
+      await service.login({ id: 'u1', email: 'a@b.com', mfaEnabled: false, firstName: 'A', role: 'USER' });
+      const refreshCall = jwt.sign.mock.calls.find((c: any[]) => c[0]?.jti);
+      expect(refreshCall?.[0].jti).toMatch(/^[0-9a-f]{32}$/);
+    });
+  });
+
+  describe('derrubar sockets', () => {
+    it('logout derruba só os sockets do token desta sessão', async () => {
+      const { service, events, jwt } = makeService();
+      jwt.decode.mockReturnValue({ exp: nowS() + 3600 });
+      await service.logout('rt-1', { userId: 'u1', accessToken: 'at-1' });
+      expect(events.emit).toHaveBeenCalledWith('auth.sessions.revoked', {
+        userId: 'u1', reason: 'logout', accessTokenHash: sha('at-1'),
+      });
+    });
+
+    it('logout sem access token não derruba nada', async () => {
+      const { service, events } = makeService();
+      await service.logout(undefined, { userId: 'u1', accessToken: null });
+      expect(events.emit).not.toHaveBeenCalled();
+    });
+
+    it('troca de senha derruba todos os sockets da conta', async () => {
+      const { service, client, events } = makeService();
+      const hash = await bcrypt.hash('current1', 4);
+      client.user.findUnique.mockResolvedValue({ id: 'u1', email: 'a@b.com', password: hash, firstName: 'A' });
+      await service.changePassword('u1', { currentPassword: 'current1', newPassword: 'NewPass1' });
+      expect(events.emit).toHaveBeenCalledWith('auth.sessions.revoked', { userId: 'u1', reason: 'password' });
+    });
+  });
+
+  describe('conta desativada', () => {
+    it('reset de senha não reativa conta desativada', async () => {
+      const { service, client, jwt } = makeService();
+      jwt.verify.mockReturnValue({ type: 'password_reset', email: 'a@b.com', userId: 'u1' });
+      client.user.findUnique.mockResolvedValue({
+        id: 'u1', email: 'a@b.com', password: null, isActive: false, deletedAt: null, firstName: 'A',
+      });
+      await expect(service.resetPassword({ token: 't', password: 'NewPass1' })).rejects.toThrow(/disabled/);
+      expect(client.user.update).not.toHaveBeenCalled();
+    });
+
+    it('login pelo Google recusa conta desativada', async () => {
+      const { service, client } = makeService();
+      client.user.findFirst.mockResolvedValue({ id: 'u1', email: 'a@b.com', avatarUrl: null, isActive: false, deletedAt: null });
+      await expect(
+        service.validateGoogleUser({ googleId: 'g1', email: 'a@b.com', firstName: 'A', lastName: 'B', avatarUrl: null }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+    });
+  });
+});
